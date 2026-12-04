@@ -1,0 +1,22 @@
+{
+  "name": "sodomall-hoam-order",
+  "version": "1.0.0",
+  "private": true,
+  "description": "소도몰 충주호암점 고객 주문 웹앱 (공구·바로 픽업 주문 + 사장님 주문 관리)",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "next": "16.5.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.7.0"
+  }
+}
