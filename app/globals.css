@@ -212,13 +212,6 @@ a {
   color: #fff;
 }
 
-.hero-chip.admin {
-  background: rgba(255, 255, 255, 0.92);
-  color: var(--brand-dark);
-  border-color: transparent;
-  font-weight: 700;
-}
-
 /* ---------- 안내 ---------- */
 .notice {
   margin: 16px 2px 0;

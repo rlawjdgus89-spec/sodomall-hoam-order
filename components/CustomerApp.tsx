@@ -500,9 +500,6 @@ export default function CustomerApp() {
       <header className="hero">
         <div className="hero-top">
           <span className="addr">📍 {STORE.address}</span>
-          <a className="hero-chip admin" href="/admin">
-            사장님 →
-          </a>
         </div>
         <h1>{STORE.name}</h1>
         <p>
