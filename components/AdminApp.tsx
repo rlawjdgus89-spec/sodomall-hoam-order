@@ -4,14 +4,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { STATUS_LABEL, amountText, compactDateTime, formatPrice, shortDate, shortDateTime, timeAgo } from "@/lib/catalog";
 import { arrivalLabel, arrivalSortKey, isFutureArrival, todayISO } from "@/lib/dates";
 import { decodeCsvBytes, describeCsvParse, parseOrderCsv, type CsvParseResult } from "@/lib/csvImport";
-import { IwinvError, maskIwinvId, type IwinvProgress } from "@/lib/iwinv";
-import {
-  clearIwinvCreds,
-  fetchIwinvOrdersClient,
-  loadIwinvCreds,
-  saveIwinvCreds,
-  type StoredIwinvCreds,
-} from "@/lib/iwinvClient";
 import { planBatchNotify, resolveBatchRecipients } from "@/lib/batchNotify";
 import { describeParse, parseOrdersText, type ParseResult } from "@/lib/orderText";
 import {
@@ -76,32 +68,17 @@ interface SyncStatus {
   lastSyncAt: string | null;
   lastMessage: string | null;
   mode?: "upstash" | "temporary";
+  /** 서버에 소도몰 계정이 저장돼 있는지 */
+  configured?: boolean;
+  source?: "env" | "saved" | "none";
+  /** 가려진 지점 아이디 (비밀번호는 오지 않습니다) */
+  username?: string;
 }
 
-/** 장부 불러오기 진행 문구 (폰에서 직접 받는 동안) */
-const SYNC_STAGE_LABEL: Record<string, string> = {
-  reserved: "예약",
-  picked_up: "픽업완료",
-  no_show: "노쇼",
-  cancelled: "취소",
-};
-
-function syncStageText(event: IwinvProgress): string {
-  if (event.stage === "login") return "장부 로그인 중…";
-  const label = SYNC_STAGE_LABEL[String(event.status ?? "")] ?? "주문";
-  return `주문 불러오는 중… (${label} ${event.page ?? 1}쪽 · ${event.rows ?? 0}건)`;
-}
-
-function describeSyncError(error: unknown): string {
-  if (error instanceof IwinvError) {
-    if (error.code === "auth") return "소도몰 지점 아이디·비밀번호가 맞지 않아요. 다시 확인해 주세요.";
-    if (error.code === "network") {
-      return "소도몰 장부에 연결하지 못했어요. 폰 인터넷(와이파이·데이터)을 확인하고 다시 눌러 주세요.";
-    }
-    return error.message;
-  }
-  if (error instanceof Error && error.message) return error.message;
-  return "장부를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.";
+interface SyncResult extends SyncStatus {
+  ok?: boolean;
+  error?: string;
+  message?: string;
 }
 
 export default function AdminApp() {
@@ -137,9 +114,6 @@ export default function AdminApp() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [iwinvId, setIwinvId] = useState("");
   const [iwinvPw, setIwinvPw] = useState("");
-  // 사장님 폰 브라우저에 저장해 둔 소도몰 지점 계정 (이 기기에서만)
-  const [storedCreds, setStoredCreds] = useState<StoredIwinvCreds | null>(null);
-  const [syncStage, setSyncStage] = useState<string | null>(null);
 
   const [busyItem, setBusyItem] = useState<string | null>(null);
   const [sendNotes, setSendNotes] = useState<Record<string, string>>({});
@@ -233,99 +207,62 @@ export default function AdminApp() {
     if (pin) void loadSyncStatus(pin);
   }, [pin, loadSyncStatus]);
 
-  useEffect(() => {
-    setStoredCreds(loadIwinvCreds());
-  }, []);
-
   /**
-   * 소도몰 장부에서 불러오기 — **사장님 폰이 장부에 직접** 로그인해 주문을 받고,
-   * 받은 주문만 서버(`/api/admin/sync-iwinv/import`)로 보내 저장합니다.
-   * (Vercel 서버에서 직접 부르면 해외 IP라 401이 나서 폰이 대신 부릅니다)
+   * 소도몰 장부에서 불러오기 — **서버**(`/api/admin/sync-iwinv`)가 지점 관리자 장부에
+   * 직접 로그인해 주문을 받아 앱 주문목록에 바로 반영합니다.
+   *
+   * - `save`  아이디·비밀번호를 서버에 저장하고 바로 한 번 불러옵니다.
+   * - `sync`  저장된 계정으로 불러오기만 합니다.
+   * - `clear` 저장한 계정을 지웁니다.
+   *
+   * 계정은 서버 저장소에만 두고, 화면에는 아이디를 가려서만 보여 줍니다.
    */
-  async function syncFromPhone(mode: "sync" | "save" | "clear") {
+  async function syncFromServer(mode: "sync" | "save" | "clear") {
     if (!pin || syncBusy) return;
     setSyncError(null);
     setSyncMessage(null);
 
-    if (mode === "clear") {
-      clearIwinvCreds();
-      setStoredCreds(null);
-      setIwinvId("");
-      setIwinvPw("");
-      setSyncMessage("이 기기에 저장한 소도몰 계정을 지웠어요. 다음에는 아이디·비밀번호를 다시 넣어 주세요.");
-      return;
-    }
-
-    const creds =
-      mode === "save"
-        ? { id: iwinvId.trim(), pw: iwinvPw }
-        : storedCreds
-          ? { id: storedCreds.id, pw: storedCreds.pw }
-          : null;
-    if (!creds?.id || !creds.pw) {
+    if (mode === "save" && (!iwinvId.trim() || !iwinvPw)) {
       setSyncError("소도몰 지점 아이디와 비밀번호를 먼저 넣어 주세요.");
       return;
     }
 
     setSyncBusy(true);
-    setSyncStage("장부 로그인 중…");
     try {
-      const collected = await fetchIwinvOrdersClient(creds, {
-        onProgress: (event) => setSyncStage(syncStageText(event)),
-      });
-      setSyncStage(`저장 중… (${collected.rows.length}건)`);
-
-      const res = await fetch("/api/admin/sync-iwinv/import", {
+      const res = await fetch("/api/admin/sync-iwinv", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-admin-pin": pin },
-        body: JSON.stringify({
-          rows: collected.rows,
-          username: collected.username || creds.id,
-          branchName: collected.branchName,
-          today: todayISO(),
-          fetched: collected.fetched,
-          skippedOld: collected.skippedOld,
-          duplicateRows: collected.duplicateRows,
-          truncated: collected.truncated,
-          pages: collected.pages,
-        }),
+        body: JSON.stringify(
+          mode === "save"
+            ? { action: "save", id: iwinvId.trim(), pw: iwinvPw, closedDays: 30 }
+            : { action: mode, closedDays: 30 },
+        ),
       });
-      const result = (await res.json()) as {
-        ok?: boolean;
-        error?: string;
-        message?: string;
-        lastSyncAt?: string;
-        mode?: "upstash" | "temporary";
-      };
+      const result = (await res.json()) as SyncResult;
       if (!res.ok || !result.ok) {
-        setSyncError(result.error ?? "장부 주문을 저장하지 못했어요.");
+        setSyncError(result.error ?? "장부를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.");
         return;
       }
 
-      // 장부 로그인·수신·저장이 모두 끝난 뒤에만 이 기기에 계정을 기억합니다.
-      let message = result.message ?? "장부를 불러왔어요.";
-      if (mode === "save") {
-        const saved = saveIwinvCreds(creds);
-        setStoredCreds({ id: creds.id, pw: creds.pw });
+      if (mode === "save" || mode === "clear") {
         setIwinvPw("");
-        if (!saved) {
-          message =
-            "이 브라우저에는 계정 저장이 막혀 있어요. 다음에도 아이디·비밀번호를 다시 넣어 주세요. (주문은 정상으로 불러왔어요)";
-        }
+        if (mode === "clear") setIwinvId("");
       }
       setSyncStatus((prev) => ({
         lastSyncAt: result.lastSyncAt ?? new Date().toISOString(),
-        lastMessage: result.message ?? "장부를 불러왔어요.",
+        lastMessage: result.lastMessage ?? result.message ?? "장부를 불러왔어요.",
         mode: result.mode ?? prev?.mode,
+        configured: result.configured ?? prev?.configured,
+        source: result.source ?? prev?.source,
+        username: result.username ?? prev?.username,
       }));
-      setSyncMessage(message);
-      setToast("소도몰 장부를 불러왔어요");
+      setSyncMessage(result.message ?? "장부를 불러왔어요.");
+      setToast(mode === "clear" ? "저장한 소도몰 계정을 지웠어요" : "소도몰 장부를 불러왔어요");
       void load(pin);
-    } catch (error) {
-      setSyncError(describeSyncError(error));
+    } catch {
+      setSyncError("장부를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.");
     } finally {
       setSyncBusy(false);
-      setSyncStage(null);
     }
   }
 
@@ -1562,7 +1499,7 @@ export default function AdminApp() {
               <div className="paste-body">
                 <p className="hint">
                   소도몰 지점 관리자 장부에서 <b>예약(미픽업) 전체</b>와 <b>최근 30일 픽업·취소·노쇼</b>를
-                  바로 가져옵니다. 사장님 폰이 장부에 직접 연결해 주문을 받아 오고, 서버는 받은 주문을 저장만 해요.
+                  바로 가져옵니다. 서버가 소도몰 장부에 직접 연결해 주문을 받아 오니, 사장님 폰으로 따로 로그인하지 않아도 돼요.
                   CSV를 내려받아 올리지 않아도 최신 상태로 맞춰져요.
                   <br />
                   앱에서 적은 <b>메모·결제 상태·픽업 표시</b>는 그대로 두고, 같은 주문은 두 번 들어오지 않습니다.
@@ -1575,20 +1512,20 @@ export default function AdminApp() {
                   </p>
                 ) : null}
 
-                {storedCreds ? (
+                {syncStatus?.configured ? (
                   <>
                     <p className="hint">
-                      계정 <b>{maskIwinvId(storedCreds.id)}</b> · 이 폰에 저장됨
+                      계정 <b>{syncStatus.username || "저장됨"}</b> · 서버에 저장됨
                     </p>
                     <div className="row-buttons">
                       <button
                         className="mini solid"
-                        onClick={() => void syncFromPhone("sync")}
+                        onClick={() => void syncFromServer("sync")}
                         disabled={syncBusy}
                       >
                         {syncBusy ? "불러오는 중…" : "지금 장부에서 불러오기"}
                       </button>
-                      <button className="mini ghost" onClick={() => void syncFromPhone("clear")} disabled={syncBusy}>
+                      <button className="mini ghost" onClick={() => void syncFromServer("clear")} disabled={syncBusy}>
                         계정 지우기
                       </button>
                     </div>
@@ -1617,7 +1554,7 @@ export default function AdminApp() {
                       </div>
                       <button
                         className="mini"
-                        onClick={() => void syncFromPhone("save")}
+                        onClick={() => void syncFromServer("save")}
                         disabled={syncBusy || !iwinvId.trim() || !iwinvPw}
                       >
                         {syncBusy ? "확인 중…" : "다시 저장하고 불러오기"}
@@ -1648,20 +1585,19 @@ export default function AdminApp() {
                     </div>
                     <button
                       className="mini"
-                      onClick={() => void syncFromPhone("save")}
+                      onClick={() => void syncFromServer("save")}
                       disabled={syncBusy || !iwinvId.trim() || !iwinvPw}
                     >
                       {syncBusy ? "불러오는 중…" : "저장하고 불러오기"}
                     </button>
                     <p className="hint">
                       한 번만 저장하면 다음부터는 [지금 장부에서 불러오기]만 누르면 돼요.
-                      아이디·비밀번호는 <b>이 폰 브라우저에만</b> 저장하고, 서버로는 주문만 보내요.
-                      폰을 바꾸면 새 폰에서 한 번 다시 넣어 주시면 됩니다.
+                      아이디·비밀번호는 <b>서버에만</b> 보관하고 화면에는 다시 보여 주지 않아요.
                     </p>
                   </>
                 )}
 
-                {syncBusy && syncStage ? <p className="hint">⏳ {syncStage}</p> : null}
+                {syncBusy ? <p className="hint">⏳ 장부에서 주문을 받아 오는 중… (주문이 많으면 1분쯤 걸려요)</p> : null}
 
                 {syncStatus?.lastSyncAt ? (
                   <p className="hint">

@@ -2,7 +2,6 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const { importIwinvRows } = require("../.test-build/lib/iwinvImport.js");
-const { fetchIwinvOrdersClient } = require("../.test-build/lib/iwinvClient.js");
 
 function emptyState() {
   return { version: 2, customers: [], items: [], reservations: [], pushLogs: [], seq: 1 };
