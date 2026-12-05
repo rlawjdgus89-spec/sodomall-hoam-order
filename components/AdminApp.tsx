@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { STATUS_LABEL, amountText, compactDateTime, formatPrice, shortDate, shortDateTime, timeAgo } from "@/lib/catalog";
 import { arrivalLabel, arrivalSortKey, isFutureArrival, todayISO } from "@/lib/dates";
 import { decodeCsvBytes, describeCsvParse, parseOrderCsv, type CsvParseResult } from "@/lib/csvImport";
-import { planBatchNotify } from "@/lib/batchNotify";
+import { planBatchNotify, resolveBatchRecipients } from "@/lib/batchNotify";
 import { describeParse, parseOrdersText, type ParseResult } from "@/lib/orderText";
 import {
   ADMIN_STATUS_SHORT,
@@ -25,6 +25,7 @@ interface CustomerRow {
   id: string;
   phone: string;
   phone4: string;
+  nickname?: string;
   pushDevices: number;
   consentAt: string;
   createdAt: string;
@@ -63,6 +64,16 @@ function isClosed(status: PickupStatus): boolean {
   return status === "picked" || status === "cancelled" || status === "noshow";
 }
 
+interface SyncStatus {
+  configured: boolean;
+  source: "env" | "saved" | "none";
+  username: string;
+  savedAt: string | null;
+  lastSyncAt: string | null;
+  lastMessage: string | null;
+  mode?: "upstash" | "temporary";
+}
+
 export default function AdminApp() {
   const [pin, setPin] = useState<string | null>(null);
   const [pinInput, setPinInput] = useState("");
@@ -87,6 +98,15 @@ export default function AdminApp() {
   const [csvImporting, setCsvImporting] = useState(false);
   const [csvMessage, setCsvMessage] = useState<string | null>(null);
   const csvInputRef = useRef<HTMLInputElement | null>(null);
+
+  // 소도몰 장부(iwinv) 직접 불러오기
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [iwinvId, setIwinvId] = useState("");
+  const [iwinvPw, setIwinvPw] = useState("");
 
   const [busyItem, setBusyItem] = useState<string | null>(null);
   const [sendNotes, setSendNotes] = useState<Record<string, string>>({});
@@ -162,6 +182,51 @@ export default function AdminApp() {
     const timer = setTimeout(() => setToast(null), 3200);
     return () => clearTimeout(timer);
   }, [toast]);
+
+  const loadSyncStatus = useCallback(async (currentPin: string) => {
+    try {
+      const res = await fetch("/api/admin/sync-iwinv", {
+        headers: { "x-admin-pin": currentPin },
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      setSyncStatus((await res.json()) as SyncStatus);
+    } catch {
+      /* 상태를 못 읽어도 나머지 화면은 그대로 씁니다 */
+    }
+  }, []);
+
+  useEffect(() => {
+    if (pin) void loadSyncStatus(pin);
+  }, [pin, loadSyncStatus]);
+
+  async function runSync(action: "sync" | "save" | "clear") {
+    if (!pin || syncBusy) return;
+    setSyncBusy(true);
+    setSyncError(null);
+    setSyncMessage(null);
+    try {
+      const res = await fetch("/api/admin/sync-iwinv", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-admin-pin": pin },
+        body: JSON.stringify({ action, id: iwinvId, pw: iwinvPw }),
+      });
+      const result = (await res.json()) as SyncStatus & { ok?: boolean; error?: string; message?: string };
+      if (typeof result.configured === "boolean") setSyncStatus(result);
+      if (!res.ok || !result.ok) {
+        setSyncError(result.error ?? "장부를 불러오지 못했어요.");
+        return;
+      }
+      setIwinvPw("");
+      setSyncMessage(result.message ?? "장부를 불러왔어요.");
+      if (action !== "clear") setToast("소도몰 장부를 불러왔어요");
+      void load(pin);
+    } catch {
+      setSyncError("연결을 확인하고 다시 시도해 주세요.");
+    } finally {
+      setSyncBusy(false);
+    }
+  }
 
   async function login() {
     const candidate = pinInput.trim();
@@ -287,6 +352,25 @@ export default function AdminApp() {
     [batchPlan],
   );
 
+  /** 같은 뒷번호가 여럿이면 닉네임까지 맞는 손님에게만 갑니다 — 미리보기도 같은 기준으로 */
+  const batchRecipients = useMemo(
+    () =>
+      resolveBatchRecipients(
+        customers.map((customer) => ({
+          id: customer.id,
+          phone: customer.phone,
+          phone4: customer.phone4,
+          nickname: customer.nickname,
+          consentAt: customer.consentAt,
+          createdAt: customer.createdAt,
+          updatedAt: customer.createdAt,
+          pushSubscriptions: [],
+        })),
+        batchPlan.groups,
+      ),
+    [customers, batchPlan],
+  );
+
   function toggleItem(id: string) {
     setSelectedItemIds((prev) => {
       const next = { ...prev };
@@ -311,7 +395,8 @@ export default function AdminApp() {
 
   async function sendBatch() {
     if (!pin || !batchPlan.itemIds.length) return;
-    const message = `선택한 품목 ${batchPlan.itemIds.length}개를 입고 완료로 바꾸고, 예약 손님 ${batchPlan.groups.length}명에게 알림 ${batchPlan.groups.length}통을 보낼까요?`;
+    const targetCount = batchRecipients.targets.length;
+    const message = `선택한 품목 ${batchPlan.itemIds.length}개를 입고 완료로 바꾸고, 예약 손님 ${targetCount}명에게 알림 ${targetCount}통을 보낼까요?`;
     if (!window.confirm(message)) return;
     setBatchBusy(true);
     setBatchNote(null);
@@ -1360,6 +1445,132 @@ export default function AdminApp() {
 
       {tab === "orders" ? (
         <>
+          <div className="panel">
+            <button className="panel-toggle" onClick={() => setSyncOpen((prev) => !prev)}>
+              <span>🔄 소도몰 장부에서 불러오기</span>
+              <span>
+                {syncOpen
+                  ? "접기"
+                  : syncStatus?.lastSyncAt
+                    ? `지난 불러오기 ${shortDateTime(syncStatus.lastSyncAt)}`
+                    : "열기"}
+              </span>
+            </button>
+
+            {syncOpen ? (
+              <div className="paste-body">
+                <p className="hint">
+                  소도몰 지점 관리자 장부에서 <b>예약(미픽업) 전체</b>와 <b>최근 30일 픽업·취소·노쇼</b>를
+                  바로 가져옵니다. CSV를 내려받아 올리지 않아도 최신 상태로 맞춰져요.
+                  <br />
+                  앱에서 적은 <b>메모·결제 상태·픽업 표시</b>는 그대로 두고, 같은 주문은 두 번 들어오지 않습니다.
+                </p>
+
+                {syncStatus?.mode === "temporary" ? (
+                  <p className="hint">
+                    ⚠️ 지금은 임시 저장소예요. 서버가 새로 뜨면 주문이 사라질 수 있으니, Upstash(Redis)를
+                    연결해 두시는 게 좋아요.
+                  </p>
+                ) : null}
+
+                {syncStatus?.configured ? (
+                  <>
+                    <p className="hint">
+                      계정 <b>{syncStatus.username}</b> ·{" "}
+                      {syncStatus.source === "env" ? "Vercel 환경변수" : "서버에 저장됨"}
+                    </p>
+                    <div className="row-buttons">
+                      <button className="mini solid" onClick={() => void runSync("sync")} disabled={syncBusy}>
+                        {syncBusy ? "불러오는 중…" : "지금 장부에서 불러오기"}
+                      </button>
+                      {syncStatus.source === "saved" ? (
+                        <button className="mini ghost" onClick={() => void runSync("clear")} disabled={syncBusy}>
+                          계정 지우기
+                        </button>
+                      ) : null}
+                    </div>
+
+                    {syncStatus.source === "saved" ? (
+                      <details className="policy">
+                        <summary>아이디·비밀번호 다시 저장</summary>
+                        <div className="field" style={{ marginTop: 10 }}>
+                          <label htmlFor="iwinv-id-again">소도몰 지점 아이디</label>
+                          <input
+                            id="iwinv-id-again"
+                            value={iwinvId}
+                            onChange={(event) => setIwinvId(event.target.value)}
+                            placeholder="예) 0011"
+                            autoComplete="username"
+                          />
+                        </div>
+                        <div className="field">
+                          <label htmlFor="iwinv-pw-again">비밀번호</label>
+                          <input
+                            id="iwinv-pw-again"
+                            type="password"
+                            value={iwinvPw}
+                            onChange={(event) => setIwinvPw(event.target.value)}
+                            autoComplete="current-password"
+                          />
+                        </div>
+                        <button
+                          className="mini"
+                          onClick={() => void runSync("save")}
+                          disabled={syncBusy || !iwinvId.trim() || !iwinvPw}
+                        >
+                          {syncBusy ? "확인 중…" : "다시 저장하고 불러오기"}
+                        </button>
+                      </details>
+                    ) : null}
+                  </>
+                ) : (
+                  <>
+                    <div className="field">
+                      <label htmlFor="iwinv-id">소도몰 지점 아이디</label>
+                      <input
+                        id="iwinv-id"
+                        value={iwinvId}
+                        onChange={(event) => setIwinvId(event.target.value)}
+                        placeholder="예) 0011"
+                        autoComplete="username"
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="iwinv-pw">비밀번호</label>
+                      <input
+                        id="iwinv-pw"
+                        type="password"
+                        value={iwinvPw}
+                        onChange={(event) => setIwinvPw(event.target.value)}
+                        autoComplete="current-password"
+                      />
+                    </div>
+                    <button
+                      className="mini"
+                      onClick={() => void runSync("save")}
+                      disabled={syncBusy || !iwinvId.trim() || !iwinvPw}
+                    >
+                      {syncBusy ? "불러오는 중…" : "저장하고 불러오기"}
+                    </button>
+                    <p className="hint">
+                      한 번만 저장하면 다음부터는 [지금 불러오기]만 누르면 돼요.
+                      비밀번호는 서버에만 보관하고 화면에는 다시 보여 주지 않아요.
+                      (Vercel 환경변수 <b>IWINV_ID</b>·<b>IWINV_PW</b>를 넣어 두면 그 값을 먼저 씁니다)
+                    </p>
+                  </>
+                )}
+
+                {syncStatus?.lastSyncAt ? (
+                  <p className="hint">
+                    지난 불러오기 {shortDateTime(syncStatus.lastSyncAt)} · {syncStatus.lastMessage}
+                  </p>
+                ) : null}
+                {syncError ? <p className="error">{syncError}</p> : null}
+                {syncMessage ? <p className="hint">{syncMessage}</p> : null}
+              </div>
+            ) : null}
+          </div>
+
           <div className="panel order-panel">
             <h3 className="order-panel-title">주문목록</h3>
 
@@ -1716,7 +1927,7 @@ export default function AdminApp() {
             <div className="batch-copy">
               <b>선택 {batchPlan.itemIds.length}개 품목</b>
               <span>
-                예약 손님 {batchPlan.groups.length}명에게 알림 {batchPlan.groups.length}통
+                예약 손님 {batchRecipients.targets.length}명에게 알림 {batchRecipients.targets.length}통
                 {batchAmount ? ` · ${formatPrice(batchAmount)}` : ""}
               </span>
               {batchPlan.skippedCancelled || batchPlan.skippedNoShow || batchPlan.skippedWaiting ? (

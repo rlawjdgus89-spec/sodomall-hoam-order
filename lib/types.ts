@@ -53,6 +53,11 @@ export interface Customer {
   phone: string;
   /** 숫자만 4자리 */
   phone4: string;
+  /**
+   * 주문할 때 쓰는 닉네임 (카톡·당근 이름).
+   * 같은 뒷 4자리를 여러 명이 쓰는 매장이라, 입고 알림을 그 사람에게만 보내려면 필요합니다.
+   */
+  nickname?: string;
   /** 개인정보 수집·알림 수신 동의 시각 (ISO) */
   consentAt: string;
   createdAt: string;
@@ -130,6 +135,15 @@ export interface PushLog {
   at: string;
 }
 
+/** 소도몰 지점 관리자(sodomall1.iwinv.net) 장부 연동 설정 — 사장님 화면에서만 보입니다. */
+export interface IwinvSettings {
+  /** 지점 아이디 (0011) */
+  id: string;
+  /** 지점 비밀번호 — 서버 저장소에만 두고 화면으로는 절대 돌려주지 않습니다. */
+  pw: string;
+  savedAt: string;
+}
+
 export interface StoreState {
   version: 2;
   customers: Customer[];
@@ -137,6 +151,10 @@ export interface StoreState {
   reservations: Reservation[];
   pushLogs: PushLog[];
   seq: number;
+  /** 소도몰 장부 자동연동 계정 (없으면 환경변수 IWINV_ID/IWINV_PW를 씁니다) */
+  iwinv?: IwinvSettings;
+  /** 마지막으로 장부를 불러온 때와 결과 (환경변수·저장 계정 모두) */
+  iwinvLast?: { at: string; message: string };
   /** 환경변수 VAPID 키가 없을 때 자동 생성해 보관하는 키 */
   vapid?: { publicKey: string; privateKey: string };
   /** 예전(v1) 주문형 앱 데이터 — 지우지 않고 보관만 합니다. */

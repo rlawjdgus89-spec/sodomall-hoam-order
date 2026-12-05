@@ -18,6 +18,8 @@ export interface BatchLine {
 }
 
 export interface BatchGroup {
+  /** 같은 뒷번호·같은 닉네임끼리 묶는 열쇠 (`0112|꼼지`) */
+  key: string;
   phone4: string;
   nickname: string;
   lines: BatchLine[];
@@ -54,6 +56,20 @@ export interface PhoneSets {
   registered?: Set<string>;
   /** 알림을 켠 손님 */
   subscribed?: Set<string>;
+}
+
+function groupKeyOf(phone4: string, nickname: string): string {
+  return `${phone4}|${nickname.trim().toLowerCase()}`;
+}
+
+/**
+ * 알림 묶음의 열쇠 — **뒷번호 + 닉네임**.
+ *
+ * 같은 뒷 4자리를 여러 명이 쓰는 매장이라, 뒷번호만으로 묶으면
+ * A 손님 알림에 B 손님 물건이 섞입니다. 닉네임이 다르면 따로 묶습니다.
+ */
+export function batchGroupKey(phone4: string, nickname: string): string {
+  return groupKeyOf(phone4, nickname);
 }
 
 function amountOf(reservation: Reservation, item?: PickupItem): number {
@@ -100,9 +116,12 @@ export function planBatchNotify(
     }
 
     const item = items.find((entry) => entry.id === reservation.itemId);
+    const nickname = (reservation.nickname ?? "").trim();
+    const key = groupKeyOf(reservation.phone4, nickname);
     const group =
-      groups.get(reservation.phone4) ??
+      groups.get(key) ??
       ({
+        key,
         phone4: reservation.phone4,
         nickname: "",
         lines: [],
@@ -132,11 +151,13 @@ export function planBatchNotify(
     group.qty += reservation.qty;
     group.count += 1;
     group.itemCount = group.lines.length;
-    groups.set(reservation.phone4, group);
+    groups.set(key, group);
     targetReservationIds.push(reservation.id);
   }
 
-  const list = [...groups.values()].sort((a, b) => a.phone4.localeCompare(b.phone4));
+  const list = [...groups.values()].sort(
+    (a, b) => a.phone4.localeCompare(b.phone4) || a.nickname.localeCompare(b.nickname, "ko"),
+  );
   const registeredSet = phones.registered ?? null;
   const subscribedSet = phones.subscribed ?? null;
 
@@ -191,10 +212,11 @@ export function buildBatchMessage(
   };
 }
 
-/** 사장님 화면에 보여 줄 미리보기 문구 */
-export function describeBatch(plan: BatchPlan): string {
-  if (!plan.groups.length) return "알림을 받을 예약이 없어요.";
-  return `품목 ${plan.itemIds.length}개 → 손님 ${plan.groups.length}명에게 알림 ${plan.groups.length}통`;
+/** 사장님 화면에 보여 줄 미리보기 문구 (실제 보낼 인원을 알면 그것으로) */
+export function describeBatch(plan: BatchPlan, targetCount?: number): string {
+  const count = targetCount ?? plan.groups.length;
+  if (!count) return "알림을 받을 예약이 없어요.";
+  return `품목 ${plan.itemIds.length}개 → 손님 ${count}명에게 알림 ${count}통`;
 }
 
 /** 알림을 켠 손님의 구독 목록 */
@@ -202,4 +224,88 @@ export function subscriptionsOf(customers: Customer[], phone4: string) {
   return customers
     .filter((customer) => customer.phone4 === phone4)
     .flatMap((customer) => customer.pushSubscriptions ?? []);
+}
+
+/** 넘겨받은 손님들의 구독 목록 */
+export function subscriptionsOfCustomers(customers: Customer[]) {
+  return customers.flatMap((customer) => customer.pushSubscriptions ?? []);
+}
+
+export interface GroupRecipients {
+  group: BatchGroup;
+  customers: Customer[];
+  /**
+   * 닉네임 없이 번호만 등록한 손님에게 보내는 경우.
+   * 같은 뒷번호가 여럿이라 어느 물건인지 가릴 수 없으니,
+   * 상품 이름·금액 없이 "입고된 상품이 있어요" 안내만 보냅니다.
+   */
+  generic?: boolean;
+}
+
+export interface RecipientPlan {
+  /** 실제로 알림을 보낼 묶음과 그 손님들 */
+  targets: GroupRecipients[];
+  /** 닉네임이 없어 상품 이름 없이 안내만 받는 손님 수 */
+  genericRecipients: number;
+  /** 닉네임이 둘 이상이라 닉네임으로 나눠 보낸 뒷번호 수 */
+  sharedPhones: number;
+}
+
+function normalizeNickname(value: string | undefined | null): string {
+  return String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/**
+ * 손님(등록된 번호)과 알림 묶음을 짝지어 줍니다.
+ *
+ * - 뒷번호가 겹치지 않는 손님: 그 번호를 등록한 손님 모두에게 한 통 (지금까지와 같음)
+ * - 같은 뒷번호를 쓰는 사람이 둘 이상이면: **뒷번호 + 닉네임**이 모두 같은 손님에게만 보냅니다.
+ * - 닉네임을 저장하지 않은 손님(예전 등록)은 뒷번호만으로 묶되,
+ *   상품 이름이 섞이지 않게 `generic` 안내 한 통만 받습니다.
+ */
+export function resolveBatchRecipients(customers: Customer[], groups: BatchGroup[]): RecipientPlan {
+  const byPhone = new Map<string, BatchGroup[]>();
+  for (const group of groups) {
+    const list = byPhone.get(group.phone4) ?? [];
+    list.push(group);
+    byPhone.set(group.phone4, list);
+  }
+
+  const targets: GroupRecipients[] = [];
+  let genericRecipients = 0;
+  let sharedPhones = 0;
+
+  for (const [phone4, phoneGroups] of byPhone) {
+    const phoneCustomers = customers.filter((customer) => customer.phone4 === phone4);
+    if (phoneGroups.length === 1) {
+      targets.push({ group: phoneGroups[0], customers: phoneCustomers });
+      continue;
+    }
+
+    sharedPhones += 1;
+    for (const group of phoneGroups) {
+      const wanted = normalizeNickname(group.nickname);
+      const matched = phoneCustomers.filter((customer) => {
+        const saved = normalizeNickname(customer.nickname);
+        if (!wanted || !saved) return false;
+        return saved === wanted;
+      });
+      if (matched.length) targets.push({ group, customers: matched });
+    }
+
+    const unknown = phoneCustomers.filter((customer) => !normalizeNickname(customer.nickname));
+    if (unknown.length) {
+      const unnamed = phoneGroups.find((group) => !normalizeNickname(group.nickname));
+      if (unnamed) {
+        const existing = targets.find((target) => target.group.key === unnamed.key);
+        if (existing) existing.customers = [...existing.customers, ...unknown];
+        else targets.push({ group: unnamed, customers: unknown });
+      } else {
+        targets.push({ group: phoneGroups[0], customers: unknown, generic: true });
+      }
+      genericRecipients += unknown.length;
+    }
+  }
+
+  return { targets, genericRecipients, sharedPhones };
 }

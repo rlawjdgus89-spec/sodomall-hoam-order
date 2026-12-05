@@ -144,3 +144,52 @@ test("입고일이 다르면 다른 품목으로 둔다", () => {
   applyCsvImport(state, [{ ...row, externalId: "2", arrivalDate: "2026-12-15" }], { now, nextId });
   assert.equal(state.items.length, 2);
 });
+
+test("장부 자동연동은 앱에서 적은 메모·결제 상태·픽업 시각을 되돌리지 않는다", () => {
+  const state = emptyState();
+  applyCsvImport(state, makeRows(), { now, nextId });
+  const target = state.reservations.find((entry) => entry.externalId === "1001");
+  target.memo = "봉투 2장";
+  target.paymentStatus = "결제완료";
+  target.prepaid = true;
+  target.status = "picked";
+  target.pickedUpAt = "2026-12-05T13:20:00+09:00";
+
+  const incoming = [
+    {
+      ...makeRows()[0],
+      qty: 3,
+      amount: 17700,
+      memo: "장부 메모",
+      payment: "unpaid",
+      prepaid: false,
+      status: "confirmed",
+      pickupAt: "2026-12-05T13:40:00+09:00",
+    },
+  ];
+  const counts = applyCsvImport(state, incoming, { now, nextId, preserveLocal: true });
+  const after = state.reservations.find((entry) => entry.externalId === "1001");
+  assert.equal(counts.updatedReservations, 1);
+  assert.equal(after.qty, 3); // 수량·금액은 장부 기준으로 맞춤
+  assert.equal(after.amount, 17700);
+  assert.equal(after.memo, "봉투 2장"); // 앱 메모 유지
+  assert.equal(after.paymentStatus, "결제완료"); // 앱 결제 상태 유지
+  assert.equal(after.prepaid, true);
+  assert.equal(after.status, "picked"); // 픽업완료 유지 (mergeCsvStatus)
+  assert.equal(after.pickedUpAt, "2026-12-05T13:20:00+09:00"); // 앱에서 누른 시각 유지
+});
+
+test("CSV 파일을 직접 올릴 때는 지금처럼 장부 값으로 맞춘다", () => {
+  const state = emptyState();
+  applyCsvImport(state, makeRows(), { now, nextId });
+  const target = state.reservations.find((entry) => entry.externalId === "1001");
+  target.memo = "봉투 2장";
+
+  applyCsvImport(
+    state,
+    [{ ...makeRows()[0], memo: "장부 메모" }],
+    { now, nextId },
+  );
+  const after = state.reservations.find((entry) => entry.externalId === "1001");
+  assert.equal(after.memo, "장부 메모");
+});

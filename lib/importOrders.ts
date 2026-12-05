@@ -16,6 +16,14 @@ import type { CsvOrderRow } from "./csvImport";
 export interface ImportOptions {
   now: string;
   nextId: (prefix: string) => string;
+  /**
+   * 매장에서 직접 손본 값을 지키는 모드 (소도몰 장부 자동연동).
+   * - 메모: 앱에 적어 둔 메모가 있으면 장부의 빈 메모·다른 메모로 덮어쓰지 않습니다.
+   * - 결제 상태·선결제: 이미 기록된 결제 상태를 장부 값으로 되돌리지 않습니다.
+   * - 픽업일시: 앱에서 [픽업]을 눌러 남긴 시각을 그대로 둡니다.
+   * CSV 파일을 직접 올릴 때는 이 옵션을 주지 않아 장부 기준으로 맞춥니다.
+   */
+  preserveLocal?: boolean;
 }
 
 export interface ImportCounts {
@@ -163,31 +171,40 @@ export function applyCsvImport(state: StoreState, rows: CsvOrderRow[], opts: Imp
         changed = true;
       }
       if (row.payment || row.prepaid) {
-        if (existing.prepaid !== row.prepaid) {
-          existing.prepaid = row.prepaid;
-          changed = true;
-        }
-        const paymentStatus = paymentStatusFromCsv(row);
-        if (paymentStatus && existing.paymentStatus !== paymentStatus) {
-          existing.paymentStatus = paymentStatus;
-          changed = true;
+        const keepPayment = Boolean(opts.preserveLocal) && Boolean(existing.paymentStatus);
+        if (!keepPayment) {
+          if (existing.prepaid !== row.prepaid) {
+            existing.prepaid = row.prepaid;
+            changed = true;
+          }
+          const paymentStatus = paymentStatusFromCsv(row);
+          if (paymentStatus && existing.paymentStatus !== paymentStatus) {
+            existing.paymentStatus = paymentStatus;
+            changed = true;
+          }
         }
       }
       if (nextStatus === "picked" && row.pickupAt && existing.pickedUpAt !== row.pickupAt) {
-        existing.pickedUpAt = row.pickupAt;
-        changed = true;
+        if (!opts.preserveLocal || !existing.pickedUpAt) {
+          existing.pickedUpAt = row.pickupAt;
+          changed = true;
+        }
       }
       if (row.orderedAt && existing.orderedAt !== row.orderedAt) {
         existing.orderedAt = row.orderedAt;
         changed = true;
       }
       if (row.pickupAt && existing.pickupAt !== row.pickupAt) {
-        existing.pickupAt = row.pickupAt;
-        changed = true;
+        if (!opts.preserveLocal || !existing.pickupAt) {
+          existing.pickupAt = row.pickupAt;
+          changed = true;
+        }
       }
       if (row.memo && existing.memo !== row.memo) {
-        existing.memo = row.memo;
-        changed = true;
+        if (!opts.preserveLocal || !existing.memo) {
+          existing.memo = row.memo;
+          changed = true;
+        }
       }
       if (row.externalId && existing.externalId !== row.externalId) {
         existing.externalId = row.externalId;

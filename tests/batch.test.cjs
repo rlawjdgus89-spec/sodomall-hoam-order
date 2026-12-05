@@ -105,3 +105,93 @@ test("없는 품목 ID는 조용히 빼고 알려 준다", () => {
   assert.deepEqual(plan.itemIds, ["i1"]);
   assert.deepEqual(plan.missingItemIds, ["없음"]);
 });
+
+const { resolveBatchRecipients } = require("../.test-build/lib/batchNotify.js");
+
+function customer(id, phone4, nickname, endpoints) {
+  return {
+    id,
+    phone: `010-0000-${phone4}`,
+    phone4,
+    nickname,
+    consentAt: "2026-12-01T00:00:00.000Z",
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    pushSubscriptions: (endpoints ?? []).map((endpoint) => ({
+      endpoint,
+      keys: { p256dh: "p", auth: "a" },
+      createdAt: "2026-12-01T00:00:00.000Z",
+    })),
+  };
+}
+
+test("같은 뒷번호라도 닉네임이 다르면 알림을 따로 만든다", () => {
+  const base = {
+    items: [item("i1", "효성어묵", "2026-12-09"), item("i2", "오드퍼퓸", "2026-12-09")],
+    reservations: [
+      reservation("r1", "i1", "0112", 1, "confirmed", { nickname: "꼼지", amount: 1000 }),
+      reservation("r2", "i2", "0112", 1, "confirmed", { nickname: "나동이맘", amount: 2000 }),
+    ],
+  };
+  const plan = planBatchNotify(base, ["i1", "i2"], true);
+  assert.equal(plan.groups.length, 2);
+  assert.deepEqual(
+    plan.groups.map((group) => group.nickname).sort((a, b) => a.localeCompare(b, "ko")),
+    ["꼼지", "나동이맘"],
+  );
+});
+
+test("알림은 뒷번호 + 닉네임이 모두 같은 손님에게만 간다", () => {
+  const customers = [
+    customer("c1", "0112", "꼼지", ["e1"]),
+    customer("c2", "0112", "나동이맘", ["e2"]),
+  ];
+  const base = {
+    items: [item("i1", "효성어묵", "2026-12-09"), item("i2", "오드퍼퓸", "2026-12-09")],
+    reservations: [
+      reservation("r1", "i1", "0112", 1, "confirmed", { nickname: "꼼지", amount: 1000 }),
+      reservation("r2", "i2", "0112", 1, "confirmed", { nickname: "나동이맘", amount: 2000 }),
+    ],
+  };
+  const plan = planBatchNotify(base, ["i1", "i2"], true);
+  const recipients = resolveBatchRecipients(customers, plan.groups);
+
+  assert.equal(recipients.targets.length, 2);
+  assert.equal(recipients.genericRecipients, 0);
+  const forGgomsi = recipients.targets.find((target) => target.group.nickname === "꼼지");
+  assert.deepEqual(forGgomsi.customers.map((entry) => entry.id), ["c1"]);
+  const forNadongi = recipients.targets.find((target) => target.group.nickname === "나동이맘");
+  assert.deepEqual(forNadongi.customers.map((entry) => entry.id), ["c2"]);
+});
+
+test("닉네임을 저장하지 않은 손님은 예전처럼 뒷번호로 안내만 받는다", () => {
+  const customers = [
+    customer("c1", "0112", "꼼지", ["e1"]),
+    customer("c2", "0112", "", ["e2"]),
+    customer("c3", "0112", "나동이맘", ["e3"]),
+  ];
+  const base = {
+    items: [item("i1", "효성어묵", "2026-12-09"), item("i2", "오드퍼퓸", "2026-12-09")],
+    reservations: [
+      reservation("r1", "i1", "0112", 1, "confirmed", { nickname: "꼼지", amount: 1000 }),
+      reservation("r2", "i2", "0112", 1, "confirmed", { nickname: "나동이맘", amount: 2000 }),
+    ],
+  };
+  const recipients = resolveBatchRecipients(customers, planBatchNotify(base, ["i1", "i2"], true).groups);
+  const generic = recipients.targets.find((target) => target.generic);
+  assert.ok(generic);
+  assert.deepEqual(generic.customers.map((entry) => entry.id), ["c2"]);
+  assert.equal(recipients.genericRecipients, 1);
+});
+
+test("뒷번호가 겹치지 않으면 닉네임이 없어도 그대로 보낸다", () => {
+  const customers = [customer("c1", "4871", "", ["e1"])];
+  const base = {
+    items: [item("i1", "효성어묵", "2026-12-09")],
+    reservations: [reservation("r1", "i1", "4871", 2, "confirmed", { nickname: "나동이맘", amount: 11800 })],
+  };
+  const recipients = resolveBatchRecipients(customers, planBatchNotify(base, ["i1"], true).groups);
+  assert.equal(recipients.targets.length, 1);
+  assert.equal(recipients.targets[0].generic, undefined);
+  assert.equal(recipients.targets[0].customers[0].id, "c1");
+});

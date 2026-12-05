@@ -11,9 +11,11 @@ function noStore(data: unknown, status = 200): Response {
 /**
  * 손님 번호 등록 (최초 1회)
  * - 전체 번호 + 동의 시각을 저장하고, 화면에는 뒷 4자리와 가림 처리한 번호만 돌려줍니다.
+ * - 닉네임(카톡·당근 이름)은 선택이지만, 같은 뒷 4자리를 여러 명이 쓰는 매장에서는
+ *   이 값이 있어야 입고 알림을 그 사람에게만 보낼 수 있습니다.
  */
 export async function POST(request: Request) {
-  let body: { phone?: string; consent?: boolean };
+  let body: { phone?: string; consent?: boolean; nickname?: string };
   try {
     body = (await request.json()) as typeof body;
   } catch {
@@ -29,6 +31,11 @@ export async function POST(request: Request) {
     return noStore({ error: "휴대폰 번호를 010-0000-0000 형식으로 적어 주세요." }, 400);
   }
 
+  const nickname = String(body.nickname ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 20);
+
   const state = await getState();
   const now = new Date().toISOString();
   let customer = state.customers.find((entry) => entry.phone === phone);
@@ -37,6 +44,7 @@ export async function POST(request: Request) {
   if (customer) {
     customer.consentAt = now;
     customer.updatedAt = now;
+    if (nickname && customer.nickname !== nickname) customer.nickname = nickname;
   } else {
     customer = {
       id: newId("c"),
@@ -47,6 +55,7 @@ export async function POST(request: Request) {
       updatedAt: now,
       pushSubscriptions: [],
     };
+    if (nickname) customer.nickname = nickname;
     state.customers = [...state.customers, customer];
   }
   await saveState(state);
@@ -56,6 +65,7 @@ export async function POST(request: Request) {
     ok: true,
     customerId: saved.id,
     phone4: saved.phone4,
+    nickname: saved.nickname ?? "",
     maskedPhone: maskPhone(saved.phone),
     alreadyRegistered,
     pushDevices: saved.pushSubscriptions.length,

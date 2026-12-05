@@ -3,7 +3,7 @@ import os from "os";
 import path from "path";
 import { normalizeArrivalDate } from "./dates";
 import { normalizeReservation } from "./orders";
-import type { PickupItem, Reservation, StoreState } from "./types";
+import type { Customer, PickupItem, Reservation, StoreState } from "./types";
 
 /**
  * 저장소
@@ -72,6 +72,41 @@ function normalizeReservations(raw: unknown): Reservation[] {
   return list;
 }
 
+function normalizeCustomers(raw: unknown): Customer[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((entry): entry is Customer => Boolean(entry) && typeof entry === "object")
+    .map((customer) => {
+      // 닉네임은 나중에 생긴 칸입니다 — 없으면 그대로 두고, 있으면 다듬어 둡니다.
+      const nickname = typeof customer.nickname === "string" ? customer.nickname.trim().slice(0, 20) : "";
+      if (nickname) return { ...customer, nickname };
+      const { nickname: _drop, ...rest } = customer;
+      return rest as Customer;
+    });
+}
+
+function normalizeIwinv(raw: unknown): StoreState["iwinv"] {
+  if (!raw || typeof raw !== "object") return undefined;
+  const value = raw as Record<string, unknown>;
+  const id = typeof value.id === "string" ? value.id.trim().slice(0, 40) : "";
+  const pw = typeof value.pw === "string" ? value.pw.slice(0, 100) : "";
+  if (!id || !pw) return undefined;
+  return {
+    id,
+    pw,
+    savedAt: typeof value.savedAt === "string" ? value.savedAt : new Date(0).toISOString(),
+  };
+}
+
+function normalizeIwinvLast(raw: unknown): StoreState["iwinvLast"] {
+  if (!raw || typeof raw !== "object") return undefined;
+  const value = raw as Record<string, unknown>;
+  const at = typeof value.at === "string" ? value.at : "";
+  const message = typeof value.message === "string" ? value.message.slice(0, 200) : "";
+  if (!at || !message) return undefined;
+  return { at, message };
+}
+
 function normalize(raw: unknown): StoreState {
   const base = emptyState();
   if (!raw || typeof raw !== "object") return base;
@@ -86,7 +121,7 @@ function normalize(raw: unknown): StoreState {
 
   return {
     version: 2,
-    customers: Array.isArray(value.customers) ? value.customers : [],
+    customers: normalizeCustomers(value.customers),
     items: normalizeItems(value.items),
     reservations: normalizeReservations(value.reservations),
     pushLogs: Array.isArray(value.pushLogs) ? value.pushLogs : [],
@@ -95,6 +130,8 @@ function normalize(raw: unknown): StoreState {
       value.vapid && typeof value.vapid.publicKey === "string" && typeof value.vapid.privateKey === "string"
         ? value.vapid
         : undefined,
+    iwinv: normalizeIwinv((value as { iwinv?: unknown }).iwinv),
+    iwinvLast: normalizeIwinvLast((value as { iwinvLast?: unknown }).iwinvLast),
     legacy,
   };
 }

@@ -1,6 +1,12 @@
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { STORE, formatPrice } from "@/lib/catalog";
-import { buildBatchMessage, describeBatch, planBatchNotify, subscriptionsOf } from "@/lib/batchNotify";
+import {
+  buildBatchMessage,
+  describeBatch,
+  planBatchNotify,
+  resolveBatchRecipients,
+  subscriptionsOfCustomers,
+} from "@/lib/batchNotify";
 import { sendToSubscription } from "@/lib/push";
 import { getState, newId, saveState } from "@/lib/store";
 import type { PushLogError } from "@/lib/types";
@@ -46,13 +52,16 @@ export async function POST(request: Request) {
       .map((customer) => customer.phone4),
   );
   const plan = planBatchNotify(state, itemIds, includeWaiting, { registered, subscribed });
+  // 같은 뒷번호를 쓰는 손님이 여럿이면 닉네임이 같은 손님에게만 보냅니다.
+  const recipients = resolveBatchRecipients(state.customers, plan.groups);
 
-  const preview = plan.groups.slice(0, 5).map((group) => ({
+  const preview = recipients.targets.slice(0, 5).map(({ group, generic }) => ({
     phone4: group.phone4,
     nickname: group.nickname,
     ...buildBatchMessage(group, STORE.name),
     amount: group.amount,
     count: group.count,
+    generic: Boolean(generic),
   }));
 
   if (dryRun) {
@@ -60,17 +69,19 @@ export async function POST(request: Request) {
       ok: true,
       dryRun: true,
       items: plan.itemIds.length,
-      targetCustomers: plan.groups.length,
+      targetCustomers: recipients.targets.length,
       targetReservations: plan.targetReservationIds.length,
       registered: plan.registered,
       unregistered: plan.unregistered,
       noSub: plan.noSub,
+      sharedPhones: recipients.sharedPhones,
+      genericRecipients: recipients.genericRecipients,
       skippedPicked: plan.skippedPicked,
       skippedCancelled: plan.skippedCancelled,
       skippedNoShow: plan.skippedNoShow,
       skippedWaiting: plan.skippedWaiting,
       preview,
-      message: describeBatch(plan),
+      message: describeBatch(plan, recipients.targets.length),
     });
   }
 
@@ -103,10 +114,10 @@ export async function POST(request: Request) {
   const failures: PushLogError[] = [];
   const custom = String(body.message ?? "").trim().slice(0, 80);
 
-  for (const group of plan.groups) {
-    const subscriptions = subscriptionsOf(state.customers, group.phone4);
-    const registered = state.customers.some((customer) => customer.phone4 === group.phone4);
-    if (!registered) {
+  for (const target of recipients.targets) {
+    const group = target.group;
+    const subscriptions = subscriptionsOfCustomers(target.customers);
+    if (!target.customers.length) {
       unregistered += 1;
       continue;
     }
@@ -118,7 +129,11 @@ export async function POST(request: Request) {
     const message = buildBatchMessage(group, STORE.name);
     const payload = {
       title: message.title,
-      body: custom || message.body,
+      body:
+        custom ||
+        (target.generic
+          ? "입고된 상품이 있어요. 앱에서 내 내역을 확인해 주세요."
+          : message.body),
       url: `/?p=${group.phone4}`,
       tag: message.tag,
       icon: "/icon-192.png",
@@ -182,7 +197,7 @@ export async function POST(request: Request) {
       itemId: plan.itemIds[0] ?? "",
       itemIds: plan.itemIds,
       itemName,
-      customers: plan.groups.length,
+      customers: recipients.targets.length,
       sent,
       noSub,
       unregistered,
@@ -200,6 +215,9 @@ export async function POST(request: Request) {
   const parts = [`손님 ${sent}명에게 알림을 보냈어요`];
   if (noSub) parts.push(`알림 안 켠 손님 ${noSub}명`);
   if (unregistered) parts.push(`번호 미등록 ${unregistered}명`);
+  if (recipients.genericRecipients) {
+    parts.push(`닉네임 미등록 ${recipients.genericRecipients}명(상품명 없이 안내)`);
+  }
   if (plan.skippedWaiting) parts.push(`예약대기 ${plan.skippedWaiting}명 제외`);
   if (plan.skippedPicked) parts.push(`이미 픽업완료 ${plan.skippedPicked}건`);
   if (plan.skippedCancelled) parts.push(`취소 ${plan.skippedCancelled}건`);
@@ -215,11 +233,13 @@ export async function POST(request: Request) {
     itemName,
     totalAmount,
     totalAmountText: formatPrice(totalAmount),
-    targetCustomers: plan.groups.length,
+    targetCustomers: recipients.targets.length,
     targetReservations: plan.targetReservationIds.length,
     sent,
     noSub,
     unregistered,
+    sharedPhones: recipients.sharedPhones,
+    genericRecipients: recipients.genericRecipients,
     expired,
     stale,
     failed,
@@ -230,6 +250,6 @@ export async function POST(request: Request) {
     errors: failures.slice(0, 5),
     lastError: lastError ?? null,
     notifiedAt: now,
-    message: plan.groups.length ? parts.join(" · ") : "알림을 받을 예약이 없어요. 품목은 픽업가능으로 바꿔 두었습니다.",
+    message: recipients.targets.length ? parts.join(" · ") : "알림을 받을 예약이 없어요. 품목은 픽업가능으로 바꿔 두었습니다.",
   });
 }

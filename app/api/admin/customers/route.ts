@@ -34,10 +34,11 @@ export async function GET(request: Request) {
   const customers = [...state.customers].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
 
   if (format === "csv") {
-    const header = ["휴대폰번호", "뒷4자리", "알림구독", "알림기기수", "동의시각", "등록일"];
+    const header = ["휴대폰번호", "뒷4자리", "닉네임", "알림구독", "알림기기수", "동의시각", "등록일"];
     const rows = customers.map((customer) => [
       customer.phone,
       customer.phone4,
+      customer.nickname ?? "",
       (customer.pushSubscriptions?.length ?? 0) > 0 ? "구독중" : "미구독",
       String(customer.pushSubscriptions?.length ?? 0),
       customer.consentAt.slice(0, 19).replace("T", " "),
@@ -59,6 +60,7 @@ export async function GET(request: Request) {
         id: customer.id,
         phone: customer.phone,
         phone4: customer.phone4,
+        nickname: customer.nickname ?? "",
         pushDevices: customer.pushSubscriptions?.length ?? 0,
         consentAt: customer.consentAt,
         createdAt: customer.createdAt,

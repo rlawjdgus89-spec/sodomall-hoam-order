@@ -36,7 +36,33 @@ interface LookupSummary {
   nicknames: string[];
 }
 
+interface NicknameGroup {
+  /** 닉네임 (빈 값이면 '이름 없이 주문한 건') */
+  nickname: string;
+  count: number;
+  active: number;
+}
+
+interface LookupResponse {
+  items?: LookupItem[];
+  summary?: LookupSummary;
+  registered?: boolean;
+  needsNickname?: boolean;
+  nicknameGroups?: NicknameGroup[];
+  selectedNickname?: string;
+  error?: string;
+}
+
 const STORAGE_PHONE4 = "hoam.v2.phone4";
+const STORAGE_NICK = "hoam.v2.nick.";
+
+function readSavedNickname(phone4: string): string {
+  try {
+    return localStorage.getItem(STORAGE_NICK + phone4) ?? "";
+  } catch {
+    return "";
+  }
+}
 
 type PushState = "idle" | "on" | "denied" | "unsupported" | "error";
 
@@ -143,7 +169,12 @@ export default function CustomerApp() {
   const [consent, setConsent] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [registerError, setRegisterError] = useState<string | null>(null);
-  const [registered, setRegistered] = useState<{ phone4: string; maskedPhone: string; phone: string } | null>(null);
+  const [registered, setRegistered] = useState<{
+    phone4: string;
+    maskedPhone: string;
+    phone: string;
+    nickname?: string;
+  } | null>(null);
   const [registerOpen, setRegisterOpen] = useState(false);
   const [pushState, setPushState] = useState<PushState>("idle");
   const [pushBusy, setPushBusy] = useState(false);
@@ -158,13 +189,20 @@ export default function CustomerApp() {
     registered: boolean;
   } | null>(null);
   const [remembered, setRemembered] = useState(false);
-  const [nickFilter, setNickFilter] = useState("");
+  /** 같은 뒷번호가 여럿이라 닉네임을 골라야 하는 상태 */
+  const [needsNickname, setNeedsNickname] = useState(false);
+  const [nickGroups, setNickGroups] = useState<NicknameGroup[]>([]);
+  const [nickFilter, setNickFilter] = useState<string | null>(null);
+  const [regNickname, setRegNickname] = useState("");
+  const [regNickOptions, setRegNickOptions] = useState<NicknameGroup[]>([]);
+  const [nickCustom, setNickCustom] = useState(false);
+  const [nickBusy, setNickBusy] = useState(false);
   const [selected, setSelected] = useState<Record<string, true>>({});
 
   const resultRef = useRef<HTMLDivElement | null>(null);
   const registerRef = useRef<HTMLDivElement | null>(null);
 
-  const runLookup = useCallback(async (phone4: string) => {
+  const runLookup = useCallback(async (phone4: string, nickname?: string) => {
     if (!/^\d{4}$/.test(phone4)) {
       setLookupError("연락처 뒤 4자리 숫자를 적어 주세요.");
       return;
@@ -175,30 +213,54 @@ export default function CustomerApp() {
       const res = await fetch("/api/orders/lookup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone4 }),
+        body: JSON.stringify({ phone4, nickname }),
       });
-      const data = (await res.json()) as {
-        items?: LookupItem[];
-        summary?: LookupSummary;
-        registered?: boolean;
-        error?: string;
-      };
+      const data = (await res.json()) as LookupResponse;
       if (!res.ok || !data.items || !data.summary) {
         setLookupError(data.error ?? "조회하지 못했어요. 잠시 후 다시 시도해 주세요.");
         return;
       }
-      setResult({
-        phone4,
-        items: data.items,
-        summary: data.summary,
-        registered: Boolean(data.registered),
-      });
-      setNickFilter("");
+
+      const groups = data.nicknameGroups ?? [];
+      setNickGroups(groups);
+      setNeedsNickname(Boolean(data.needsNickname));
+
+      if (data.needsNickname) {
+        // 같은 뒷번호를 쓰는 분이 여럿 — 닉네임을 골라야 내 물건만 보입니다.
+        setNickFilter(null);
+        setResult({
+          phone4,
+          items: [],
+          summary: data.summary,
+          registered: Boolean(data.registered),
+        });
+      } else {
+        const chosen = data.selectedNickname ?? "";
+        setNickFilter(chosen || null);
+        setResult({
+          phone4,
+          items: data.items,
+          summary: data.summary,
+          registered: Boolean(data.registered),
+        });
+        if (chosen) setRegNickname((prev) => prev || chosen);
+        if (chosen || groups.length <= 1) {
+          try {
+            if (chosen) localStorage.setItem(STORAGE_NICK + phone4, chosen);
+            else localStorage.removeItem(STORAGE_NICK + phone4);
+          } catch {
+            /* 무시 */
+          }
+        }
+      }
+
       setSelected({});
-      try {
-        localStorage.setItem(STORAGE_PHONE4, phone4);
-      } catch {
-        /* 무시 */
+      if (!nickname) {
+        try {
+          localStorage.setItem(STORAGE_PHONE4, phone4);
+        } catch {
+          /* 무시 */
+        }
       }
       requestAnimationFrame(() => {
         resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -210,7 +272,7 @@ export default function CustomerApp() {
     }
   }, []);
 
-  // 다시 방문: 기억해 둔 뒷 4자리로 바로 조회, 알림에서 온 링크(?p=1234)도 처리
+  // 다시 방문: 기억해 둔 뒷 4자리 + 닉네임으로 바로 조회, 알림에서 온 링크(?p=1234)도 처리
   useEffect(() => {
     let saved = "";
     try {
@@ -223,9 +285,50 @@ export default function CustomerApp() {
     if (phone4) {
       setLookup4(phone4);
       setRemembered(!fromLink);
-      void runLookup(phone4);
+      const savedNick = readSavedNickname(phone4);
+      void runLookup(phone4, savedNick || undefined);
     }
   }, [runLookup]);
+
+  // 번호를 다 적으면, 그 뒷번호로 주문한 닉네임을 확인해
+  // 같은 뒷번호가 여럿인 경우 내 닉네임을 고르게 합니다 (알림이 내 것만 가도록).
+  useEffect(() => {
+    const digits = phone.replace(/\D/g, "");
+    if (digits.length < 10) {
+      setRegNickOptions([]);
+      setNickBusy(false);
+      return;
+    }
+    const phone4 = digits.slice(-4);
+    let alive = true;
+    setNickBusy(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch("/api/customers/nicknames", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ phone4 }),
+        });
+        const data = (await res.json()) as { nicknames?: NicknameGroup[] };
+        if (!alive) return;
+        const list = Array.isArray(data.nicknames) ? data.nicknames : [];
+        setRegNickOptions(list);
+        setRegNickname((prev) => {
+          if (list.length === 1) return list[0].nickname;
+          if (list.length === 0) return prev;
+          return list.some((option) => option.nickname === prev) ? prev : "";
+        });
+      } catch {
+        if (alive) setRegNickOptions([]);
+      } finally {
+        if (alive) setNickBusy(false);
+      }
+    }, 350);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [phone]);
 
   async function enablePush(withPhone: string): Promise<void> {
     if (typeof window === "undefined") return;
@@ -274,6 +377,10 @@ export default function CustomerApp() {
       setRegisterError("개인정보 수집·알림 수신에 동의해 주세요.");
       return;
     }
+    if (regNickOptions.length >= 2 && !regNickname.trim()) {
+      setRegisterError("같은 뒷번호를 쓰는 분이 여럿이에요. 내 닉네임을 골라 주세요.");
+      return;
+    }
 
     setRegistering(true);
     try {
@@ -285,6 +392,7 @@ export default function CustomerApp() {
       const data = (await res.json()) as {
         phone4?: string;
         maskedPhone?: string;
+        nickname?: string;
         error?: string;
       };
       if (!res.ok || !data.phone4) {
@@ -292,7 +400,12 @@ export default function CustomerApp() {
         return;
       }
 
-      setRegistered({ phone4: data.phone4, maskedPhone: data.maskedPhone ?? normalized, phone: normalized });
+      setRegistered({
+        phone4: data.phone4,
+        maskedPhone: data.maskedPhone ?? normalized,
+        phone: normalized,
+        nickname: data.nickname || regNickname.trim() || undefined,
+      });
       setLookup4(data.phone4);
       try {
         localStorage.setItem(STORAGE_PHONE4, data.phone4);
@@ -302,7 +415,7 @@ export default function CustomerApp() {
       setRemembered(false);
       // 번호 등록이 끝났으니 바로 알림을 시도하고, 내 내역도 보여 줍니다.
       if (thenPush) await enablePush(normalized);
-      void runLookup(data.phone4);
+      void runLookup(data.phone4, data.nickname || regNickname.trim() || undefined);
     } catch {
       setRegisterError("인터넷 연결을 확인하고 다시 시도해 주세요.");
     } finally {
@@ -310,15 +423,9 @@ export default function CustomerApp() {
     }
   }
 
-  const nicknames = result?.summary.nicknames ?? [];
-  const visibleItems = useMemo(() => {
-    const items = result?.items ?? [];
-    return nickFilter ? items.filter((item) => item.nickname === nickFilter) : items;
-  }, [result, nickFilter]);
-
   const groups = useMemo<DayGroup[]>(() => {
     const map = new Map<string, LookupItem[]>();
-    for (const item of visibleItems) {
+    for (const item of result?.items ?? []) {
       const key = item.arrivalDate || "";
       const list = map.get(key) ?? [];
       list.push(item);
@@ -339,7 +446,7 @@ export default function CustomerApp() {
         };
       })
       .sort((a, b) => arrivalSortKey(a.date).localeCompare(arrivalSortKey(b.date)));
-  }, [visibleItems]);
+  }, [result]);
 
   const selectedItems = useMemo(
     () => (result?.items ?? []).filter((item) => selected[item.id]),
@@ -358,8 +465,6 @@ export default function CustomerApp() {
       return next;
     });
   }
-
-  const nickLabel = nickFilter || (nicknames.length === 1 ? nicknames[0] : "");
 
   const pushLine =
     pushState === "on"
@@ -505,6 +610,74 @@ export default function CustomerApp() {
                 이미 등록하셨어도 같은 번호를 다시 넣어도 돼요. (중복으로 쌓이지 않고 알림만 다시 켜집니다)
               </p>
 
+              {regNickOptions.length >= 2 ? (
+                <div className="field">
+                  <label>
+                    내 닉네임 <b>· 같은 뒷번호 {regNickOptions.length}명</b>
+                  </label>
+                  <p className="hint" style={{ marginTop: -2 }}>
+                    같은 뒷번호를 쓰는 분이 여럿이에요. 카톡·당근에서 쓴 닉네임을 골라 주세요.
+                    <b> 알림이 내 것만</b> 갑니다.
+                  </p>
+                  <div className="nick-chips" role="group" aria-label="내 닉네임 선택">
+                    {regNickOptions.map((option) => (
+                      <button
+                        key={option.nickname}
+                        type="button"
+                        className="nick-chip"
+                        data-active={!nickCustom && regNickname === option.nickname}
+                        onClick={() => {
+                          setNickCustom(false);
+                          setRegNickname(option.nickname);
+                        }}
+                      >
+                        {option.nickname}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="nick-chip"
+                      data-active={nickCustom}
+                      onClick={() => {
+                        setNickCustom(true);
+                        setRegNickname("");
+                      }}
+                    >
+                      목록에 없어요
+                    </button>
+                  </div>
+                  {nickCustom ? (
+                    <input
+                      value={regNickname}
+                      onChange={(event) => setRegNickname(event.target.value.slice(0, 20))}
+                      placeholder="카톡·당근 닉네임"
+                      aria-label="내 닉네임"
+                      maxLength={20}
+                    />
+                  ) : null}
+                </div>
+              ) : (
+                <div className="field">
+                  <label htmlFor="nickname">
+                    닉네임 {regNickOptions.length === 1 ? "· 확인해 주세요" : "(선택)"}
+                  </label>
+                  <input
+                    id="nickname"
+                    value={regNickname}
+                    onChange={(event) => setRegNickname(event.target.value.slice(0, 20))}
+                    placeholder="카톡·당근에서 쓴 닉네임"
+                    maxLength={20}
+                  />
+                  <p className="hint" style={{ marginTop: 6 }}>
+                    {nickBusy
+                      ? "이 뒷번호로 주문한 닉네임을 확인하고 있어요…"
+                      : regNickOptions.length === 1
+                        ? `이 뒷번호로 주문한 닉네임은 ${regNickOptions[0].nickname} 님이에요.`
+                        : "같은 뒷번호를 쓰는 분이 여럿이면 닉네임까지 맞아야 알림이 내 것만 갑니다."}
+                  </p>
+                </div>
+              )}
+
               <label className="check" htmlFor="consent">
                 <input
                   id="consent"
@@ -520,7 +693,7 @@ export default function CustomerApp() {
               <details className="policy">
                 <summary>수집하는 정보와 쓰임새 보기</summary>
                 <ul>
-                  <li>수집 항목: 휴대폰 번호</li>
+                  <li>수집 항목: 휴대폰 번호, 닉네임(같은 뒷번호를 쓰는 분과 구분용)</li>
                   <li>이용 목적: 입고·픽업 알림 발송, 픽업 확인</li>
                   <li>보유 기간: 등록 해지 또는 삭제 요청 시까지</li>
                   <li>동의를 거부하셔도 픽업은 가능하지만, 무료 알림은 받으실 수 없어요.</li>
@@ -544,14 +717,38 @@ export default function CustomerApp() {
 
       {result ? (
         <div className="results">
-          {result.summary.ready > 0 ? (
+          {needsNickname ? (
+            <section className="nick-pick">
+              <b>같은 뒷번호를 쓰는 분이 {nickGroups.length}명이에요</b>
+              <p>
+                내 닉네임을 고르면 <b>내 물건만</b> 보여 드려요.
+                <br />
+                다른 분 내역은 보이지 않아요.
+              </p>
+              <div className="nick-chips" role="group" aria-label="닉네임 선택">
+                {nickGroups.map((group) => (
+                  <button
+                    key={group.nickname || "none"}
+                    className="nick-chip"
+                    onClick={() => void runLookup(result.phone4, group.nickname)}
+                    disabled={lookupBusy}
+                  >
+                    {group.nickname || "이름 없이 주문"} <small>{group.count}</small>
+                  </button>
+                ))}
+              </div>
+              <p className="hint">내 닉네임이 없으면 매장에 말씀해 주세요.</p>
+            </section>
+          ) : null}
+
+          {!needsNickname && result.summary.ready > 0 ? (
             <div className="ready-strip">
               <b>지금 픽업 가능 {result.summary.ready}건</b>
               <span>{result.summary.readyAmount > 0 ? formatPrice(result.summary.readyAmount) : "매장에서 결제"}</span>
             </div>
           ) : null}
 
-          {result.items.length === 0 ? (
+          {needsNickname ? null : result.items.length === 0 ? (
             <div className="empty">
               <span className="big">🧺</span>
               이 뒷번호로 예약된 물건이 없어요.
@@ -560,26 +757,14 @@ export default function CustomerApp() {
             </div>
           ) : (
             <>
-              <div className="nick-bar">{nickLabel || "????"} 님</div>
-
-              {nicknames.length > 1 ? (
-                <div className="nick-chips" role="group" aria-label="닉네임 선택">
-                  <span className="nick-chips-label">같은 뒷번호 {nicknames.length}명</span>
-                  <button className="nick-chip" data-active={nickFilter === ""} onClick={() => setNickFilter("")}>
-                    전체 {result.items.length}
+              <div className="nick-bar">
+                {nickFilter || "이름 없이 주문"} 님
+                {nickGroups.length > 1 ? (
+                  <button className="nick-change" onClick={() => void runLookup(result.phone4)} disabled={lookupBusy}>
+                    닉네임 바꾸기
                   </button>
-                  {nicknames.map((nickname) => (
-                    <button
-                      key={nickname}
-                      className="nick-chip"
-                      data-active={nickFilter === nickname}
-                      onClick={() => setNickFilter(nickname)}
-                    >
-                      {nickname} <small>{result.items.filter((item) => item.nickname === nickname).length}</small>
-                    </button>
-                  ))}
-                </div>
-              ) : null}
+                ) : null}
+              </div>
 
               {groups.map((group) => (
                 <section className="ord-card" key={group.date || "none"}>
