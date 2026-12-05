@@ -135,7 +135,7 @@ export default function InAppBrowserNotice() {
           {switching ? (
             <em>{browserName}으로 여는 중… 안 열리면 오른쪽 버튼을 눌러 주세요.</em>
           ) : info.ios ? (
-            <em>안 열리면 오른쪽 위 ⋯ → &lsquo;{browserName}로 열기&rsquo;를 눌러 주세요.</em>
+            <em>안 열리면 오른쪽 위 ⋯ → &lsquo;{browserName}로 열기&rsquo;</em>
           ) : null}
         </div>
         <button className="inapp-open" type="button" onClick={openExternally}>
