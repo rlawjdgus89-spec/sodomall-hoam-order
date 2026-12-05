@@ -112,6 +112,8 @@ export interface SendResult {
   ok: boolean;
   /** 구독이 만료·삭제된 경우 (404/410) */
   expired: boolean;
+  /** VAPID 공개키가 구독을 만든 키와 달라 계속 실패하는 경우 — 구독을 정리하고 다시 구독해야 함 */
+  stale: boolean;
   /** 푸시 서비스가 돌려준 HTTP 상태 코드 (설정 오류면 없음) */
   statusCode?: number;
   /** 구독 endpoint의 호스트만 (경로·토큰 제외) */
@@ -148,6 +150,27 @@ export function sanitizePushError(message: string): string {
     .slice(0, 300);
 }
 
+/**
+ * VAPID 키 불일치(subscription이 다른 키로 만들어짐) 판별.
+ *
+ * 구글 푸시(FCM)는 서버가 지금 쓰는 공개키와 구독을 만들 때 쓴 키가 다르면
+ *   403 · "the VAPID credentials in the authorization header do not correspond to
+ *          the credentials used to create the subscriptions."
+ * 를 돌려줍니다. 이런 구독은 몇 번을 다시 보내도 같은 오류라서,
+ * 만료(410)와 마찬가지로 정리해 두어야 죽은 구독이 계속 재시도되지 않습니다.
+ *
+ * 반대로 401(서명 오류)은 서버 키 설정 문제일 수 있어 구독을 지우지 않습니다.
+ * (키를 바로잡으면 같은 구독으로 다시 보낼 수 있음)
+ */
+export function isStaleSubscription(statusCode: number | undefined, message: string): boolean {
+  if (!message) return false;
+  // 애플·모질라 등이 돌려주는 키 해시 불일치 표기
+  if (/VapidPkHashMismatch/i.test(message)) return true;
+  if (/application[_\s-]?server[_\s-]?key/i.test(message) && /(mismatch|correspond|not match)/i.test(message)) return true;
+  if (statusCode !== 403) return false;
+  return /vapid/i.test(message);
+}
+
 export async function sendToSubscription(subscription: PushSubscriptionRecord, payload: PushPayload): Promise<SendResult> {
   const host = endpointHost(subscription.endpoint);
   try {
@@ -160,7 +183,7 @@ export async function sendToSubscription(subscription: PushSubscriptionRecord, p
       JSON.stringify(payload),
       { TTL: 60 * 60 * 24 },
     );
-    return { ok: true, expired: false, host };
+    return { ok: true, expired: false, stale: false, host };
   } catch (error) {
     const statusCode = (error as { statusCode?: number }).statusCode;
     const expired = statusCode === 404 || statusCode === 410;
@@ -169,10 +192,12 @@ export async function sendToSubscription(subscription: PushSubscriptionRecord, p
     const bodyText = typeof rawBody === "string" ? rawBody : rawBody ? JSON.stringify(rawBody) : "";
     const rawMessage = error instanceof Error ? error.message : String(error);
     const message = sanitizePushError([rawMessage, bodyText].filter(Boolean).join(" · "));
+    const stale = !expired && isStaleSubscription(statusCode, message);
 
     return {
       ok: false,
       expired,
+      stale,
       statusCode,
       host,
       error: message || "알 수 없는 오류",

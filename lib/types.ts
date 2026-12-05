@@ -86,6 +86,8 @@ export interface PushLog {
   unregistered: number;
   /** 구독이 만료된 손님 수 */
   expired: number;
+  /** 알림 키가 바뀌어 다시 연결해야 하는 손님 수 (구독은 정리해 둡니다) */
+  stale?: number;
   /** 전송에 실패한 손님 수 */
   failed: number;
   /** 실패가 난 경우 마지막 실패 원인 (성공만 한 로그에는 없습니다) */

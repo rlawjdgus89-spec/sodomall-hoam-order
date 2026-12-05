@@ -293,6 +293,7 @@ export default function AdminApp() {
         sent?: number;
         noSub?: number;
         expired?: number;
+        stale?: number;
         failed?: number;
         targetCustomers?: number;
         waitingSkipped?: number;
@@ -303,8 +304,8 @@ export default function AdminApp() {
         setSendNotes((prev) => ({ ...prev, [item.id]: result.error ?? "알림을 보내지 못했어요." }));
         return;
       }
-      // 실패가 있으면 화면에서 바로 원인을 볼 수 있게 한 줄 덧붙임
-      const reason = result.failed && result.lastError
+      // 실패·재연결 필요가 있으면 화면에서 바로 원인을 볼 수 있게 한 줄 덧붙임
+      const reason = (result.failed || result.stale) && result.lastError
         ? ` · 원인 ${result.lastError.statusCode ?? "-"}${result.lastError.host ? ` ${result.lastError.host}` : ""} ${result.lastError.message}`
         : "";
       setSendNotes((prev) => ({ ...prev, [item.id]: `${result.message ?? "알림을 보냈어요"}${reason}` }));
@@ -324,8 +325,9 @@ export default function AdminApp() {
       headers: { "Content-Type": "application/json", "x-admin-pin": pin },
       body: JSON.stringify({ phone4 }),
     });
-    const result = (await res.json()) as { ok?: boolean; error?: string; sent?: number };
-    setToast(res.ok ? `테스트 알림 ${result.sent ?? 0}건 보냈어요` : (result.error ?? "보내지 못했어요"));
+    const result = (await res.json()) as { ok?: boolean; error?: string; sent?: number; expired?: number; stale?: number };
+    const extra = result.stale ? ` · 다시 연결 필요 ${result.stale}대` : "";
+    setToast(res.ok ? `테스트 알림 ${result.sent ?? 0}건 보냈어요${extra}` : `${result.error ?? "보내지 못했어요"}${extra}`);
   }
 
   async function downloadCsv() {
@@ -742,6 +744,7 @@ export default function AdminApp() {
                   받음 {log.sent} · 알림꺼짐 {log.noSub}
                   {log.unregistered ? ` · 번호 미등록 ${log.unregistered}` : ""}
                   {log.expired ? ` · 만료 ${log.expired}` : ""}
+                  {log.stale ? ` · 재연결 필요 ${log.stale}` : ""}
                   {log.failed ? ` · 실패 ${log.failed}` : ""}
                 </span>
               </div>

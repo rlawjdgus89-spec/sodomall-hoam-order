@@ -32,6 +32,7 @@ export async function POST(request: Request) {
   let sent = 0;
   let failed = 0;
   const expiredEndpoints = new Set<string>();
+  const staleEndpoints = new Set<string>();
   const failures: PushLogError[] = [];
 
   for (const customer of customers) {
@@ -45,7 +46,15 @@ export async function POST(request: Request) {
       });
       if (result.ok) sent += 1;
       else if (result.expired) expiredEndpoints.add(subscription.endpoint);
-      else {
+      else if (result.stale) {
+        // 키가 바뀌어 계속 403이 나는 구독 — 원인은 남기고 구독은 정리합니다.
+        staleEndpoints.add(subscription.endpoint);
+        failures.push({
+          statusCode: result.statusCode,
+          host: result.host,
+          message: result.error ?? "알 수 없는 오류",
+        });
+      } else {
         failed += 1;
         failures.push({
           statusCode: result.statusCode,
@@ -56,23 +65,38 @@ export async function POST(request: Request) {
     }
   }
 
-  if (expiredEndpoints.size) {
+  const dropEndpoints = new Set<string>([...expiredEndpoints, ...staleEndpoints]);
+  if (dropEndpoints.size) {
     for (const customer of state.customers) {
       customer.pushSubscriptions = (customer.pushSubscriptions ?? []).filter(
-        (subscription) => !expiredEndpoints.has(subscription.endpoint),
+        (subscription) => !dropEndpoints.has(subscription.endpoint),
       );
     }
     await saveState(state);
   }
 
   const devices = customers.reduce((sum, customer) => sum + (customer.pushSubscriptions?.length ?? 0), 0);
-  if (!devices) return noStore({ error: "이 손님은 아직 알림을 켜지 않았어요.", sent, failed, expired: expiredEndpoints.size }, 409);
+  if (!devices) {
+    return noStore(
+      {
+        error: staleEndpoints.size
+          ? "알림 연결이 끊겼어요. 손님 폰에서 알림을 한 번 더 켜 주셔야 해요."
+          : "이 손님은 아직 알림을 켜지 않았어요.",
+        sent,
+        failed,
+        expired: expiredEndpoints.size,
+        stale: staleEndpoints.size,
+      },
+      409,
+    );
+  }
 
   return noStore({
     ok: true,
     sent,
     failed,
     expired: expiredEndpoints.size,
+    stale: staleEndpoints.size,
     devices,
     errors: failures.slice(0, 5),
     lastError: failures.length ? failures[failures.length - 1] : null,

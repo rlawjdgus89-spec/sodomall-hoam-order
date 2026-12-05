@@ -55,8 +55,10 @@ export async function POST(request: Request) {
   let sent = 0;
   let noSub = 0;
   let expired = 0;
+  let stale = 0;
   let failed = 0;
   const expiredEndpoints = new Set<string>();
+  const staleEndpoints = new Set<string>();
   // 실패 원인 기록 — 개인정보(전체 endpoint·토큰)는 담지 않고 상태코드·호스트·메시지만
   const failures: PushLogError[] = [];
 
@@ -71,6 +73,7 @@ export async function POST(request: Request) {
     }
     let delivered = false;
     let sawExpired = false;
+    let sawStale = false;
     let sawFailure = false;
     for (const subscription of subscriptions) {
       const result = await sendToSubscription(subscription, {
@@ -84,6 +87,16 @@ export async function POST(request: Request) {
       else if (result.expired) {
         sawExpired = true;
         expiredEndpoints.add(subscription.endpoint);
+      } else if (result.stale) {
+        // 키가 바뀌어 그 구독으로는 계속 403이 나는 경우.
+        // 원인은 로그에 그대로 남기고(사장님이 무엇이 문제였는지 볼 수 있게), 구독은 정리해 둡니다.
+        sawStale = true;
+        staleEndpoints.add(subscription.endpoint);
+        failures.push({
+          statusCode: result.statusCode,
+          host: result.host,
+          message: result.error ?? "알 수 없는 오류",
+        });
       } else {
         sawFailure = true;
         failures.push({
@@ -95,14 +108,16 @@ export async function POST(request: Request) {
     }
     if (delivered) sent += 1;
     else if (sawExpired) expired += 1;
+    else if (sawStale) stale += 1;
     else if (sawFailure) failed += 1;
   }
 
-  // 만료된 구독은 정리해 둡니다.
-  if (expiredEndpoints.size) {
+  // 만료된 구독과 다시 연결해야 하는 구독은 정리해 둡니다(다음 발송에서 계속 재시도하지 않게).
+  const dropEndpoints = new Set<string>([...expiredEndpoints, ...staleEndpoints]);
+  if (dropEndpoints.size) {
     for (const customer of state.customers) {
       customer.pushSubscriptions = (customer.pushSubscriptions ?? []).filter(
-        (subscription) => !expiredEndpoints.has(subscription.endpoint),
+        (subscription) => !dropEndpoints.has(subscription.endpoint),
       );
     }
   }
@@ -121,6 +136,7 @@ export async function POST(request: Request) {
       noSub,
       unregistered,
       expired,
+      stale,
       failed,
       ...(lastError ? { lastError, errors: loggedErrors } : {}),
       at: now,
@@ -130,7 +146,7 @@ export async function POST(request: Request) {
 
   await saveState(state);
 
-  const counts = { sent, noSub, unregistered, expired, failed, total: phone4Set.length, waitingSkipped };
+  const counts = { sent, noSub, unregistered, expired, stale, failed, total: phone4Set.length, waitingSkipped };
   return noStore({
     ok: true,
     item,
@@ -142,6 +158,7 @@ export async function POST(request: Request) {
     sent,
     noSub,
     expired,
+    stale,
     failed,
     errors: loggedErrors,
     lastError: lastError ?? null,
@@ -154,6 +171,7 @@ function sendMessage(counts: {
   noSub: number;
   unregistered: number;
   expired: number;
+  stale: number;
   failed: number;
   total: number;
   waitingSkipped: number;
@@ -169,6 +187,7 @@ function sendMessage(counts: {
   if (counts.unregistered) parts.push(`번호 미등록 ${counts.unregistered}명`);
   if (counts.waitingSkipped) parts.push(`예약대기 ${counts.waitingSkipped}명 제외`);
   if (counts.expired) parts.push(`구독 만료 ${counts.expired}명`);
+  if (counts.stale) parts.push(`알림 다시 연결 필요 ${counts.stale}명`);
   if (counts.failed) parts.push(`전송 실패 ${counts.failed}명`);
   return parts.join(" · ");
 }

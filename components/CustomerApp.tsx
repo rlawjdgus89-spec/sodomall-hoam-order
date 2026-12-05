@@ -43,12 +43,89 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return output;
 }
 
+/** 기존 구독을 만들 때 쓴 VAPID 공개키 바이트. 브라우저가 알려 주지 않으면 null. */
+function subscriptionKeyBytes(subscription: PushSubscription): Uint8Array | null {
+  let raw: unknown;
+  try {
+    raw = (subscription.options as { applicationServerKey?: unknown } | undefined)?.applicationServerKey;
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) {
+    const view = raw as ArrayBufferView;
+    return new Uint8Array(view.buffer as ArrayBuffer, view.byteOffset, view.byteLength);
+  }
+  return null;
+}
+
+function sameKeyBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * 브라우저에 남아 있는 푸시 구독을 서버의 VAPID 공개키와 맞춥니다.
+ *
+ * 예전(임시·자동 생성) 키로 만든 구독이 그대로 남아 있으면,
+ * `/api/push/subscribe`에 그 구독을 다시 보내고 구글 푸시가
+ *   403 "the VAPID credentials in the authorization header do not correspond to
+ *        the credentials used to create the subscriptions."
+ * 로 거절해 입고 알림이 한 통도 가지 않습니다.
+ * 그래서 키가 다르면 기존 구독을 버리고 지금 키로 새로 구독합니다.
+ * (키를 확인할 수 없는 브라우저에서는 안전하게 새로 구독합니다 — 알림 권한은 이미 허용된 상태라 바로 다시 만들어 집니다.)
+ */
+async function ensurePushSubscription(
+  registration: ServiceWorkerRegistration,
+  publicKey: string,
+): Promise<PushSubscription> {
+  const desiredKey = urlBase64ToUint8Array(publicKey);
+  const subscribe = () =>
+    registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: desiredKey as BufferSource,
+    });
+
+  let existing = await registration.pushManager.getSubscription();
+  if (existing) {
+    const currentKey = subscriptionKeyBytes(existing);
+    if (!currentKey || !sameKeyBytes(currentKey, desiredKey)) {
+      try {
+        await existing.unsubscribe();
+      } catch {
+        /* 아래에서 남아 있는지 다시 확인합니다 */
+      }
+      existing = await registration.pushManager.getSubscription();
+      if (existing) {
+        // 브라우저가 기존 구독을 지우지 못했습니다. 이대로 보내면 계속 403이 나므로 실패로 알립니다.
+        throw new Error("old subscription could not be removed");
+      }
+    }
+  }
+  if (existing) return existing;
+
+  try {
+    return await subscribe();
+  } catch (firstError) {
+    // 브라우저가 예전 구독을 붙들고 있으면 subscribe가 실패할 수 있어 한 번 더 비우고 재시도합니다.
+    try {
+      const leftover = await registration.pushManager.getSubscription();
+      if (leftover) await leftover.unsubscribe();
+      return await subscribe();
+    } catch {
+      throw firstError;
+    }
+  }
+}
+
 export default function CustomerApp() {
   const [phone, setPhone] = useState("");
   const [consent, setConsent] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [registerError, setRegisterError] = useState<string | null>(null);
-  const [registered, setRegistered] = useState<{ phone4: string; maskedPhone: string } | null>(null);
+  const [registered, setRegistered] = useState<{ phone4: string; maskedPhone: string; phone: string } | null>(null);
   const [pushState, setPushState] = useState<PushState>("idle");
   const [pushBusy, setPushBusy] = useState(false);
 
@@ -131,13 +208,7 @@ export default function CustomerApp() {
         setPushState("error");
         return;
       }
-      const existing = await registration.pushManager.getSubscription();
-      const subscription =
-        existing ??
-        (await registration.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(keyData.publicKey) as BufferSource,
-        }));
+      const subscription = await ensurePushSubscription(registration, keyData.publicKey);
 
       const res = await fetch("/api/push/subscribe", {
         method: "POST",
@@ -181,7 +252,7 @@ export default function CustomerApp() {
         return;
       }
 
-      setRegistered({ phone4: data.phone4, maskedPhone: data.maskedPhone ?? normalized });
+      setRegistered({ phone4: data.phone4, maskedPhone: data.maskedPhone ?? normalized, phone: normalized });
       setLookup4(data.phone4);
       try {
         localStorage.setItem(STORAGE_PHONE4, data.phone4);
@@ -254,7 +325,7 @@ export default function CustomerApp() {
                       ? "알림을 켜지 못했어요. 아래 버튼을 한 번 더 눌러 주세요."
                       : "알림을 준비하고 있어요…"}
             </p>
-            <button className="ghost small" onClick={() => enablePush(normalizePhone(phone) ?? "")} disabled={pushBusy}>
+            <button className="ghost small" onClick={() => enablePush(registered.phone)} disabled={pushBusy}>
               {pushBusy ? "켜는 중…" : pushState === "on" ? "알림 다시 확인" : "무료 알림 켜기"}
             </button>
             <button
