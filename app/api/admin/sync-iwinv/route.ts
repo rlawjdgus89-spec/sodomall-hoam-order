@@ -122,6 +122,7 @@ export async function POST(request: Request) {
     if (counts.cancelledReservations) parts.push(`취소 ${counts.cancelledReservations}건`);
     if (counts.createdItems) parts.push(`품목 ${counts.createdItems}개 추가`);
     if (collected.skippedOld) parts.push(`오래된 ${collected.skippedOld}건은 뺐어요`);
+    if (collected.truncated) parts.push("주문이 많아 일부만 받았어요 — 한 번 더 눌러 주세요");
     const message = parts.join(" · ");
 
     state.iwinvLast = { at: now, message };
@@ -136,6 +137,7 @@ export async function POST(request: Request) {
       mapped: collected.mapped,
       skippedOld: collected.skippedOld,
       duplicateRows: collected.duplicateRows,
+      truncated: collected.truncated,
       pages: collected.pages,
       days,
       ...counts,

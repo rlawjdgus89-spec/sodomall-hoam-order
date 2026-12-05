@@ -256,8 +256,12 @@ export interface CollectOptions {
   closedDays?: number;
   /** 한 번에 요청할 건수 (기본 200) */
   pageSize?: number;
-  /** 상태 하나당 최대 페이지 수 (기본 20) */
+  /** 상태 하나당 최대 페이지 수 (기본 40) */
   maxPages?: number;
+  /** 한 번에 받을 최대 줄 수 (기본 6,000) */
+  maxRows?: number;
+  /** 서버리스 시간 제한 안에서 끝내기 위한 전체 제한 시간(ms, 기본 45초) */
+  deadlineMs?: number;
 }
 
 export interface CollectResult {
@@ -270,6 +274,8 @@ export interface CollectResult {
   skippedOld: number;
   /** 같은 예약이 두 번 와서 한 번만 남긴 수 */
   duplicateRows: number;
+  /** 45초·6,000줄 제한에 걸려 일부만 받았는지 */
+  truncated: boolean;
   pages: number;
   branchName: string;
   username: string;
@@ -291,7 +297,9 @@ export async function collectIwinvOrders(opts: CollectOptions): Promise<CollectR
   const now = opts.now ?? new Date();
   const closedDays = opts.closedDays ?? 30;
   const pageSize = Math.min(200, Math.max(20, opts.pageSize ?? 200));
-  const maxPages = Math.max(1, opts.maxPages ?? 20);
+  const maxPages = Math.max(1, opts.maxPages ?? 40);
+  const maxRows = Math.max(1, opts.maxRows ?? 6000);
+  const deadline = Date.now() + Math.max(5000, opts.deadlineMs ?? 45000);
   const cutoff = now.getTime() - closedDays * 24 * 60 * 60 * 1000;
   const today = new Date(now.getTime() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
@@ -306,16 +314,23 @@ export async function collectIwinvOrders(opts: CollectOptions): Promise<CollectR
   let pages = 0;
   let skippedOld = 0;
   let duplicateRows = 0;
+  let truncated = false;
 
   for (const { status, recentOnly } of wanted) {
     let offset = 0;
     let pageCount = 0;
-    while (pageCount < maxPages) {
+    let statusTotal: number | null = null;
+    let reachedEnd = false;
+    while (pageCount < maxPages && seen.size < maxRows && Date.now() < deadline) {
       const page = await fetchOrdersPage(base, session, status, offset, pageSize, fetchImpl);
       pages += 1;
       pageCount += 1;
       fetched += page.rows.length;
-      if (!page.rows.length) break;
+      if (statusTotal === null && page.total !== null) statusTotal = page.total;
+      if (!page.rows.length) {
+        reachedEnd = true;
+        break;
+      }
 
       let sawOldRow = false;
       for (const raw of page.rows) {
@@ -339,13 +354,22 @@ export async function collectIwinvOrders(opts: CollectOptions): Promise<CollectR
       }
 
       offset += page.rows.length;
-      if (sawOldRow) break; // 최신 순이라 이 뒤는 더 오래된 주문뿐입니다
-      if (page.total !== null && offset >= page.total) break;
+      if (sawOldRow) {
+        // 최신 순이라 이 뒤는 더 오래된 주문뿐입니다
+        reachedEnd = true;
+        break;
+      }
+      if (statusTotal !== null && offset >= statusTotal) {
+        reachedEnd = true;
+        break;
+      }
       if (page.rows.length < pageSize) {
         // 서버가 limit을 무시하고 기본 건수만 줄 때도 있으니, 빈 페이지 전까지는 계속 받습니다.
+        if (statusTotal === null) reachedEnd = true;
         continue;
       }
     }
+    if (!reachedEnd) truncated = true;
   }
 
   return {
@@ -354,6 +378,7 @@ export async function collectIwinvOrders(opts: CollectOptions): Promise<CollectR
     mapped: seen.size,
     skippedOld,
     duplicateRows,
+    truncated,
     pages,
     branchName: session.branchName,
     username: session.username,
