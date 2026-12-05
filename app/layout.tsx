@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import InAppBrowserNotice from "@/components/InAppBrowserNotice";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -36,7 +37,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         />
         <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
       </head>
-      <body>{children}</body>
+      <body>
+        <InAppBrowserNotice />
+        {children}
+      </body>
     </html>
   );
 }
