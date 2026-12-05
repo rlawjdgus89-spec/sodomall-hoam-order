@@ -547,7 +547,7 @@ export default function CustomerApp() {
           {result.summary.ready > 0 ? (
             <div className="ready-strip">
               <b>지금 픽업 가능 {result.summary.ready}건</b>
-              <span>{formatPrice(result.summary.readyAmount) || "선결제"}</span>
+              <span>{result.summary.readyAmount > 0 ? formatPrice(result.summary.readyAmount) : "매장에서 결제"}</span>
             </div>
           ) : null}
 
