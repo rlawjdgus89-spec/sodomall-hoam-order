@@ -6,11 +6,8 @@ import type { StoreState } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
-/**
- * 소도몰 장부(`sodomall1.iwinv.net`)가 해외 서버의 로그인을 401로 막아서,
- * 이 함수만 서울 리전(icn1)에서 실행합니다. (Vercel 기본값은 미국 iad1)
- */
-export const preferredRegion = "icn1";
+// 리전은 vercel.json 의 "regions": ["icn1"](서울)로 정합니다.
+// (Next.js 16에서 preferredRegion 은 폐지되어 Node 런타임 함수에는 먹지 않습니다)
 
 function noStore(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
