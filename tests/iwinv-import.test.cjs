@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const { importIwinvRows } = require("../.test-build/lib/iwinvImport.js");
+const { collectIwinvRawRows } = require("../.test-build/lib/iwinv.js");
 
 function emptyState() {
   return { version: 2, customers: [], items: [], reservations: [], pushLogs: [], seq: 1 };
@@ -115,10 +116,9 @@ test("오래된 건을 뺐다거나 일부만 받았다는 폰의 안내를 메�
   assert.match(result.message, /일부만 받았어요/);
 });
 
-test("폰 클라이언트는 장부에 직접 붙고, 주문은 필요한 칸만 남겨 돌려준다", async () => {
+test("서버가 장부에 로그인해 주문을 받고, 토큰은 쿼리로 보낸다", async () => {
   const calls = [];
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (url, init) => {
+  const fetchImpl = async (url, init) => {
     calls.push({ url: String(url), init });
     const parsed = new URL(String(url));
     if (parsed.searchParams.get("__path") === "auth/login") {
@@ -128,28 +128,27 @@ test("폰 클라이언트는 장부에 직접 붙고, 주문은 필요한 칸만
       });
     }
     const status = parsed.searchParams.get("status");
-    const body = status === "reserved" ? [raw({ reservation_id: 61, secret_field: "do-not-send" })] : [];
+    const body = status === "reserved" ? [raw({ reservation_id: 61 })] : [];
     return new Response(JSON.stringify(body), {
       status: 200,
       headers: { "Content-Type": "application/json", "X-Total-Count": String(body.length) },
     });
   };
 
-  try {
-    const stages = [];
-    const result = await fetchIwinvOrdersClient(
-      { id: "0011", pw: "secret" },
-      { onProgress: (event) => stages.push(event.stage) },
-    );
+  const result = await collectIwinvRawRows({
+    creds: { id: "0011", pw: "secret" },
+    fetchImpl,
+    now: new Date("2026-12-05T03:00:00.000Z"),
+    closedDays: 30,
+  });
 
-    assert.equal(result.rows.length, 1);
-    assert.equal(result.rows[0].reservation_id, 61);
-    assert.equal(result.rows[0].secret_field, undefined); // 필요한 칸만 남김
-    assert.ok(calls.every((call) => call.url.startsWith("https://sodomall1.iwinv.net/api.php")));
-    assert.ok(stages.includes("login"));
-    assert.ok(stages.includes("page"));
-    assert.deepEqual(JSON.parse(calls[0].init.body), { username: "0011", password: "secret" });
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  assert.equal(result.rows.length, 1);
+  assert.equal(result.rows[0].reservation_id, 61);
+  assert.ok(calls.every((call) => call.url.startsWith("https://sodomall1.iwinv.net/api.php")));
+  assert.deepEqual(JSON.parse(calls[0].init.body), { username: "0011", password: "secret" });
+
+  // 주문 조회는 토큰을 주소(access_token)로 보내야 합니다. (헤더만 보내면 401)
+  const orderCall = calls.find((call) => new URL(call.url).searchParams.get("__path") === "orders");
+  assert.ok(orderCall, "주문 페이지를 한 번도 부르지 않았습니다");
+  assert.equal(new URL(orderCall.url).searchParams.get("access_token"), "tok");
 });

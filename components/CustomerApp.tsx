@@ -8,7 +8,7 @@ import {
   formatPrice,
 } from "@/lib/catalog";
 import { CUSTOMER_STATUS_SHORT } from "@/lib/orders";
-import { arrivalSortKey, dateHeadLabel, isFutureArrival, todayISO } from "@/lib/dates";
+import { compareArrivalDesc, dateHeadLabel, isFutureArrival, isStaleArrival, todayISO } from "@/lib/dates";
 import { formatPhoneInput, normalizePhone } from "@/lib/phone";
 import type { PickupStatus } from "@/lib/types";
 
@@ -198,6 +198,8 @@ export default function CustomerApp() {
   const [nickCustom, setNickCustom] = useState(false);
   const [nickBusy, setNickBusy] = useState(false);
   const [selected, setSelected] = useState<Record<string, true>>({});
+  /** 90일 넘게 지난 지난 주문도 펼쳐 볼지 (기본은 접어 둠) */
+  const [showOld, setShowOld] = useState(false);
 
   const resultRef = useRef<HTMLDivElement | null>(null);
   const registerRef = useRef<HTMLDivElement | null>(null);
@@ -255,6 +257,7 @@ export default function CustomerApp() {
       }
 
       setSelected({});
+      setShowOld(false);
       if (!nickname) {
         try {
           localStorage.setItem(STORAGE_PHONE4, phone4);
@@ -423,7 +426,10 @@ export default function CustomerApp() {
     }
   }
 
-  const groups = useMemo<DayGroup[]>(() => {
+  const today = todayISO();
+
+  /** 입고일별 카드 — **최신 입고일이 먼저**(12/14 → 12/9 → 11/26 …) */
+  const dayGroups = useMemo<DayGroup[]>(() => {
     const map = new Map<string, LookupItem[]>();
     for (const item of result?.items ?? []) {
       const key = item.arrivalDate || "";
@@ -445,8 +451,19 @@ export default function CustomerApp() {
           ready: sorted.filter((item) => item.status === "ready").length,
         };
       })
-      .sort((a, b) => arrivalSortKey(a.date).localeCompare(arrivalSortKey(b.date)));
+      .sort((a, b) => compareArrivalDesc(a.date, b.date));
   }, [result]);
+
+  /** 90일 넘게 지난 지난 주문 (장부에서 옛날 예약까지 들어와 쌓입니다) */
+  const oldGroups = useMemo(
+    () => dayGroups.filter((group) => isStaleArrival(group.date, today)),
+    [dayGroups, today],
+  );
+  const groups = useMemo(
+    () => (showOld ? dayGroups : dayGroups.filter((group) => !isStaleArrival(group.date, today))),
+    [dayGroups, showOld, today],
+  );
+  const oldCount = oldGroups.reduce((sum, group) => sum + group.items.length, 0);
 
   const selectedItems = useMemo(
     () => (result?.items ?? []).filter((item) => selected[item.id]),
@@ -455,7 +472,6 @@ export default function CustomerApp() {
   const selectedAmount = selectedItems.reduce((sum, item) => sum + item.amount, 0);
   const selectedCount = selectedItems.length;
   const selectedPrepaid = selectedItems.filter((item) => item.prepaid).length;
-  const today = todayISO();
 
   function toggleSelected(id: string) {
     setSelected((prev) => {
@@ -825,6 +841,21 @@ export default function CustomerApp() {
                   </div>
                 </section>
               ))}
+
+              {groups.length === 0 && oldGroups.length ? (
+                <div className="empty">
+                  <span className="big">🗓️</span>
+                  최근 90일 안에 찾아갈 물건은 없어요.
+                  <br />
+                  그보다 오래된 지난 주문은 아래에서 펼쳐 볼 수 있어요.
+                </div>
+              ) : null}
+
+              {oldGroups.length ? (
+                <button className="old-toggle" onClick={() => setShowOld((prev) => !prev)}>
+                  {showOld ? `지난 주문 접기 (${oldCount}건)` : `90일 이전 지난 주문 ${oldCount}건 보기`}
+                </button>
+              ) : null}
 
               <div className="result-foot">
                 <span className="select-hint">가져갈 물건을 체크하면 아래에 합계가 나와요.</span>

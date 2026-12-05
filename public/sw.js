@@ -10,6 +10,15 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
 });
 
+/*
+ * 화면 요청은 손대지 않고 그대로 네트워크로 보냅니다.
+ * (캐시를 끼우지 않아 항상 최신 화면이 뜨고, 크롬이 홈 화면 앱으로 설치할 때
+ *  필요한 fetch 처리기도 이 워커에 있게 됩니다.)
+ */
+self.addEventListener("fetch", () => {
+  /* 기본 동작(네트워크) 그대로 */
+});
+
 self.addEventListener("push", (event) => {
   let data = {};
   try {

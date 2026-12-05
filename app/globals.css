@@ -670,16 +670,23 @@ a {
   display: flex;
   gap: 6px;
   margin-top: 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.admin-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .admin-tab {
-  flex: 1;
+  flex: 1 0 auto;
   padding: 10px 6px;
   border-radius: 11px;
-  font-size: 12.5px;
+  font-size: 11.8px;
   font-weight: 700;
   color: rgba(255, 255, 255, 0.6);
   background: rgba(255, 255, 255, 0.07);
+  white-space: nowrap;
 }
 
 .admin-tab[data-active="true"] {
@@ -2673,5 +2680,178 @@ a {
 }
 
 .memo-save:disabled {
+  opacity: 0.55;
+}
+
+/* ---------- 오래된 주문 접기 (90일 이전) ---------- */
+.old-toggle {
+  display: block;
+  width: 100%;
+  margin: 2px 0 14px;
+  padding: 12px 14px;
+  border: 1px dashed #cfcabb;
+  border-radius: 12px;
+  background: #fbfaf6;
+  color: #6b6455;
+  font-size: 12.5px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.old-toggle.admin {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  background: #fff;
+  border-style: solid;
+  border-color: var(--line);
+  color: #4b5650;
+}
+
+.old-toggle[data-active="true"] {
+  background: var(--brand-soft);
+  border-color: rgba(14, 122, 87, 0.25);
+  color: var(--brand-dark);
+}
+
+/* ---------- 사장님: 뒷4자리 픽업조회 ---------- */
+.pl-card {
+  margin-top: 14px;
+}
+
+.pl-summary {
+  margin: 12px 0 12px;
+  padding: 13px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: #fff;
+  box-shadow: var(--shadow);
+}
+
+.pl-summary-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pl-summary-top b {
+  font-size: 15.5px;
+  font-weight: 900;
+}
+
+.pl-summary-nums {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.pl-summary-nums b {
+  color: var(--ink);
+  font-weight: 800;
+}
+
+.pl-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+}
+
+.pl-row {
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+}
+
+.pl-row[data-status="picked"] {
+  opacity: 0.62;
+}
+
+.pl-row[data-status="cancelled"] {
+  opacity: 0.5;
+}
+
+.pl-row-top {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.pl-row-top b {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 800;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pl-qty {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.pl-amt {
+  font-size: 13px;
+  font-weight: 900;
+  white-space: nowrap;
+}
+
+.pl-row-mid {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.pl-pay {
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: #fdf0ee;
+  color: #b4453a;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.pl-pay[data-paid="true"] {
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+}
+
+.pl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.pl-actions .tiny {
+  flex: 1 1 0;
+  min-width: 74px;
+  padding: 9px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.pl-group-btn {
+  margin-left: auto;
+  padding: 5px 9px;
+  border: 1px solid rgba(14, 122, 87, 0.28);
+  border-radius: 8px;
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.pl-group-btn:disabled {
   opacity: 0.55;
 }

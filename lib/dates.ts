@@ -110,6 +110,39 @@ export function arrivalSortKey(value: string): string {
   return /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : "9999-12-31";
 }
 
+/**
+ * 화면 정렬용 — **최신 입고일이 먼저**(내림차순), 입고일이 없는 건 맨 뒤.
+ *
+ * 소도몰 장부를 불러오면 5월~9월에 예약만 하고 픽업하지 않은 옛 주문까지 들어와서,
+ * 예전에는 그 옛날 주문이 맨 위에 먼저 보였습니다. 이제는 12/14, 12/11, 12/10 … 처럼
+ * 최근 것부터 보이게 합니다.
+ */
+export function compareArrivalDesc(a: string, b: string): number {
+  const hasA = /^\d{4}-\d{2}-\d{2}$/.test(String(a ?? "").trim());
+  const hasB = /^\d{4}-\d{2}-\d{2}$/.test(String(b ?? "").trim());
+  if (!hasA && !hasB) return 0;
+  if (!hasA) return 1;
+  if (!hasB) return -1;
+  return String(b).localeCompare(String(a));
+}
+
+/** 오래된 주문으로 접어 두는 기준 일수 (이보다 지난 입고일은 기본으로 숨김) */
+export const STALE_DAYS = 90;
+
+/** 입고일이 오늘보다 `days`일 넘게 지난 날인지 — 오래된 장부 주문을 접어 둘 때 씁니다. */
+export function isStaleArrival(
+  value: string,
+  today: string = todayISO(),
+  days: number = STALE_DAYS,
+): boolean {
+  const raw = String(value ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return false;
+  const stamp = isoDayMs(raw);
+  const base = isoDayMs(today);
+  if (Number.isNaN(stamp) || Number.isNaN(base)) return false;
+  return base - stamp > days * DAY_MS;
+}
+
 /** 입고일이 오늘보다 뒤인지 (알림 문구·색 구분에 사용) */
 export function isFutureArrival(value: string, today: string = todayISO()): boolean {
   const raw = String(value ?? "").trim();

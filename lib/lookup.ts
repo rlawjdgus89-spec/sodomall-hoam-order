@@ -1,4 +1,5 @@
 import { STATUS_ORDER } from "./catalog";
+import { compareArrivalDesc } from "./dates";
 import type { PickupItem, PickupStatus, Reservation } from "./types";
 
 /**
@@ -75,10 +76,11 @@ export function buildLookupLines(
     });
   }
 
+  // 픽업할 게 먼저, 그 다음은 **최신 입고일이 먼저**(12/14 → 12/9 → 11/26 …).
   lines.sort(
     (a, b) =>
       STATUS_ORDER[a.status] - STATUS_ORDER[b.status] ||
-      String(a.arrivalDate).localeCompare(String(b.arrivalDate)) ||
+      compareArrivalDesc(a.arrivalDate, b.arrivalDate) ||
       a.name.localeCompare(b.name, "ko"),
   );
   return lines;

@@ -107,3 +107,21 @@ test("다른 뒷번호의 주문은 섞이지 않는다", () => {
   assert.equal(lines.length, 1);
   assert.equal(lines[0].id, "r1");
 });
+
+test("같은 상태면 최신 입고일이 먼저 온다", () => {
+  const later = item("i3", "12월 14일 어묵", "2026-12-14");
+  const lines = buildLookupLines(
+    [
+      reservation("r1", "i1", "0112", "꼼지"),
+      reservation("r2", "i3", "0112", "꼼지"),
+      reservation("r3", "i2", "0112", "꼼지"),
+    ],
+    [...items, later],
+    "0112",
+  );
+  // i2는 입고 완료(픽업가능)라 맨 앞, 그 뒤는 최신 입고일 순서
+  assert.deepEqual(
+    lines.map((line) => line.itemId),
+    ["i2", "i3", "i1"],
+  );
+});

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { STATUS_LABEL, amountText, compactDateTime, formatPrice, shortDate, shortDateTime, timeAgo } from "@/lib/catalog";
-import { arrivalLabel, arrivalSortKey, isFutureArrival, todayISO } from "@/lib/dates";
+import { compareArrivalDesc, arrivalLabel, dateHeadLabel, isFutureArrival, isStaleArrival, todayISO } from "@/lib/dates";
 import { decodeCsvBytes, describeCsvParse, parseOrderCsv, type CsvParseResult } from "@/lib/csvImport";
 import { planBatchNotify, resolveBatchRecipients } from "@/lib/batchNotify";
 import { describeParse, parseOrdersText, type ParseResult } from "@/lib/orderText";
@@ -16,10 +16,37 @@ import {
 } from "@/lib/orders";
 import type { PaymentStatus, PickupItem, PickupStatus, PushLog, Reservation } from "@/lib/types";
 
-type Tab = "pickup" | "orders" | "contacts" | "log";
+type Tab = "pickup" | "lookup" | "orders" | "contacts" | "log";
 type ArrivalFilter = "all" | string;
 
 const PIN_KEY = "hoam.admin.pin.v2";
+const LOOKUP_KEY = "hoam.admin.lookup4";
+
+/** 뒷 4자리 픽업조회 결과 한 줄 (손님 화면 /api/orders/lookup 과 같은 모양) */
+interface PickupLine {
+  id: string;
+  itemId: string;
+  name: string;
+  price: number;
+  qty: number;
+  amount: number;
+  arrivalDate: string;
+  nickname: string;
+  prepaid: boolean;
+  status: PickupStatus;
+  orderedAt: string;
+}
+
+interface PickupLookup {
+  phone4: string;
+  lines: PickupLine[];
+  total: number;
+  ready: number;
+  registered: boolean;
+  needsNickname: boolean;
+  nicknameGroups: { nickname: string; count: number; active: number }[];
+  selectedNickname: string | null;
+}
 
 interface CustomerRow {
   id: string;
@@ -120,6 +147,8 @@ export default function AdminApp() {
   const [includeWaiting, setIncludeWaiting] = useState(true);
 
   const [arrivalFilter, setArrivalFilter] = useState<ArrivalFilter>("all");
+  const [showOldItems, setShowOldItems] = useState(false);
+  const [showOldOrders, setShowOldOrders] = useState(false);
   const [selectedItemIds, setSelectedItemIds] = useState<Record<string, true>>({});
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchNote, setBatchNote] = useState<string | null>(null);
@@ -141,6 +170,13 @@ export default function AdminApp() {
   const [customerCsvBusy, setCustomerCsvBusy] = useState(false);
 
   const [openItemId, setOpenItemId] = useState<string | null>(null);
+
+  // 사장님 화면 안의 뒷 4자리 픽업조회 — 손님 화면과 같은 저장소를 씁니다.
+  const [plPhone4, setPlPhone4] = useState("");
+  const [plBusy, setPlBusy] = useState(false);
+  const [plError, setPlError] = useState<string | null>(null);
+  const [plResult, setPlResult] = useState<PickupLookup | null>(null);
+  const [plRowBusy, setPlRowBusy] = useState<string | null>(null);
 
   const load = useCallback(async (currentPin: string) => {
     setLoading(true);
@@ -189,6 +225,112 @@ export default function AdminApp() {
     const timer = setTimeout(() => setToast(null), 3200);
     return () => clearTimeout(timer);
   }, [toast]);
+
+  /**
+   * 사장님 화면의 뒷 4자리 픽업조회.
+   *
+   * 손님 화면(`/`)과 **같은 API · 같은 저장소(Upstash)**를 쓰기 때문에, 여기서 픽업·결제를
+   * 바꾸면 손님 화면 조회에도 그대로 나옵니다. (닉네임이 여럿이면 손님 화면처럼 닉네임부터)
+   */
+  const runPickupLookup = useCallback(async (phone4: string, nickname?: string, quiet = false) => {
+    const digits = String(phone4 ?? "").replace(/\D/g, "").slice(0, 4);
+    if (digits.length !== 4) {
+      setPlError("연락처 뒤 4자리 숫자를 적어 주세요.");
+      return;
+    }
+    if (!quiet) setPlBusy(true);
+    setPlError(null);
+    try {
+      const res = await fetch("/api/orders/lookup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone4: digits, nickname }),
+        cache: "no-store",
+      });
+      const data = (await res.json()) as {
+        items?: PickupLine[];
+        summary?: { total: number; ready: number; registered?: boolean };
+        registered?: boolean;
+        needsNickname?: boolean;
+        nicknameGroups?: { nickname: string; count: number; active: number }[];
+        selectedNickname?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.items || !data.summary) {
+        setPlError(data.error ?? "조회하지 못했어요. 잠시 후 다시 시도해 주세요.");
+        return;
+      }
+      setPlResult({
+        phone4: digits,
+        lines: data.items,
+        total: data.summary.total,
+        ready: data.summary.ready,
+        registered: Boolean(data.registered ?? data.summary.registered),
+        needsNickname: Boolean(data.needsNickname),
+        nicknameGroups: data.nicknameGroups ?? [],
+        selectedNickname: data.selectedNickname ?? null,
+      });
+      try {
+        sessionStorage.setItem(LOOKUP_KEY, digits);
+      } catch {
+        /* 무시 */
+      }
+    } catch {
+      setPlError("연결을 확인하고 다시 시도해 주세요.");
+    } finally {
+      setPlBusy(false);
+    }
+  }, []);
+
+  // 사장님 화면을 다시 열면 마지막으로 찾은 뒷 4자리를 채워 둡니다. (저절로 조회하지는 않음)
+  useEffect(() => {
+    if (!pin) return;
+    try {
+      const saved = sessionStorage.getItem(LOOKUP_KEY) ?? "";
+      if (/^\d{4}$/.test(saved)) setPlPhone4((prev) => prev || saved);
+    } catch {
+      /* 무시 */
+    }
+  }, [pin]);
+
+  // /admin 을 홈 화면에 추가했을 때 앱처럼 설치되도록 서비스 워커를 한 번 등록해 둡니다.
+  // (public/sw.js 는 화면 요청을 캐시하지 않고 그대로 넘깁니다 — 늘 최신 화면)
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.register("/sw.js").catch(() => {
+      /* 알림용 워커가 없어도 화면은 그대로 쓸 수 있습니다 */
+    });
+  }, []);
+
+  /** 픽업조회에서 한 줄(또는 여러 줄) 상태·결제 바꾸기 — 손님 화면에도 바로 반영됩니다. */
+  async function patchPickupLine(
+    ids: string[],
+    patch: { status?: PickupStatus; paymentStatus?: PaymentStatus },
+    doneText: string,
+  ) {
+    if (!pin || !ids.length || plRowBusy) return;
+    setPlRowBusy(ids[0]);
+    try {
+      const res = await fetch("/api/admin/orders", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "x-admin-pin": pin },
+        body: JSON.stringify({ reservationIds: ids, ...patch }),
+      });
+      const result = (await res.json()) as { ok?: boolean; error?: string; updated?: number };
+      if (!res.ok || !result.ok) {
+        setToast(result.error ?? "바꾸지 못했어요.");
+        return;
+      }
+      // 같은 저장소를 다시 읽어 와서 화면을 손님 화면과 맞춥니다.
+      await runPickupLookup(plResult?.phone4 ?? plPhone4, plResult?.selectedNickname ?? undefined, true);
+      setToast(ids.length > 1 ? `${doneText} ${result.updated ?? ids.length}건` : doneText);
+      void load(pin);
+    } catch {
+      setToast("연결을 확인해 주세요.");
+    } finally {
+      setPlRowBusy(null);
+    }
+  }
 
   const loadSyncStatus = useCallback(async (currentPin: string) => {
     try {
@@ -308,6 +450,8 @@ export default function AdminApp() {
 
   const itemById = useMemo(() => new Map((data?.items ?? []).map((item) => [item.id, item])), [data]);
 
+  const today = todayISO();
+
   const orderedItems = useMemo(() => {
     const items = [...(data?.items ?? [])];
     items.sort((a, b) => {
@@ -339,13 +483,30 @@ export default function AdminApp() {
           people: new Set(active.map((line) => line.phone4)).size,
         };
       })
-      .sort((a, b) => arrivalSortKey(a.date).localeCompare(arrivalSortKey(b.date)));
+      .sort((a, b) => compareArrivalDesc(a.date, b.date));
   }, [orderedItems, reservationsByItem]);
 
+  /** 90일 넘게 지난 옛 품목 — 장부에 예약만 하고 픽업하지 않은 옛 주문이 쌓여 있습니다. */
+  const oldArrivalGroups = useMemo(
+    () => arrivalGroups.filter((group) => isStaleArrival(group.date, today)),
+    [arrivalGroups, today],
+  );
+  const oldItemCount = oldArrivalGroups.reduce((sum, group) => sum + group.items.length, 0);
+  const recentItemCount = orderedItems.length - oldItemCount;
+
+  /** 화면에 펼칠 입고일 묶음 — 기본은 최근 90일만 (옛날 품목은 버튼으로 펼쳐 보기) */
+  const shownArrivalGroups = useMemo(
+    () => (showOldItems ? arrivalGroups : arrivalGroups.filter((group) => !isStaleArrival(group.date, today))),
+    [arrivalGroups, showOldItems, today],
+  );
+
   const visibleItems = useMemo(() => {
-    if (arrivalFilter === "all") return orderedItems;
-    return orderedItems.filter((item) => (item.arrivalDate || "") === arrivalFilter);
-  }, [orderedItems, arrivalFilter]);
+    const pool = orderedItems.filter(
+      (item) => showOldItems || !isStaleArrival(item.arrivalDate || "", today),
+    );
+    if (arrivalFilter === "all") return pool;
+    return pool.filter((item) => (item.arrivalDate || "") === arrivalFilter);
+  }, [orderedItems, arrivalFilter, showOldItems, today]);
 
   const visibleGroups = useMemo(() => {
     const map = new Map<string, PickupItem[]>();
@@ -355,8 +516,16 @@ export default function AdminApp() {
       list.push(item);
       map.set(key, list);
     }
-    return [...map.entries()].sort((a, b) => arrivalSortKey(a[0]).localeCompare(arrivalSortKey(b[0])));
+    return [...map.entries()].sort((a, b) => compareArrivalDesc(a[0], b[0]));
   }, [visibleItems]);
+
+  /** 90일 이전 품목을 접으면 고른 입고일 필터도 같이 풀립니다. */
+  function toggleOldItems() {
+    setShowOldItems((prev) => {
+      if (prev) setArrivalFilter("all");
+      return !prev;
+    });
+  }
 
   const registeredPhones = useMemo(() => new Set(Object.keys(data?.pushByPhone4 ?? {})), [data]);
   const subscribedPhones = useMemo(
@@ -957,6 +1126,9 @@ export default function AdminApp() {
     const phoneQuery = qPhone.replace(/\D/g, "");
     const nickQuery = qNick.trim().toLowerCase();
     const productQuery = qProduct.trim().toLowerCase();
+    // 번호·닉네임·제품명으로 찾을 때는 옛 주문까지 같이 찾습니다. (못 찾으면 답답하니까요)
+    const searching = Boolean(phoneQuery || nickQuery || productQuery);
+    const hideOld = !showOldOrders && !searching;
 
     const rows = (data?.reservations ?? []).map((reservation) => {
       const item = itemById.get(reservation.itemId);
@@ -964,6 +1136,7 @@ export default function AdminApp() {
     });
 
     const filtered = rows.filter(({ reservation, item }) => {
+      if (hideOld && isStaleArrival(item?.arrivalDate ?? "", today)) return false;
       if (!statusMatchesFilter(reservation.status, statusFilters)) return false;
       if (prepayFilter !== "all") {
         const paid = paymentOf(reservation) === "결제완료";
@@ -976,16 +1149,68 @@ export default function AdminApp() {
       return true;
     });
 
+    // 최신 입고일이 먼저 (12/14 → 12/9 → 11/26 …), 입고일 없는 건 맨 뒤
     return filtered.sort((a, b) => {
-      const dateA = arrivalSortKey(a.item?.arrivalDate ?? "");
-      const dateB = arrivalSortKey(b.item?.arrivalDate ?? "");
       return (
-        dateA.localeCompare(dateB) ||
+        compareArrivalDesc(a.item?.arrivalDate ?? "", b.item?.arrivalDate ?? "") ||
         (a.item?.name ?? "").localeCompare(b.item?.name ?? "", "ko") ||
         a.reservation.phone4.localeCompare(b.reservation.phone4)
       );
     });
-  }, [data, itemById, statusFilters, prepayFilter, qPhone, qNick, qProduct]);
+  }, [data, itemById, statusFilters, prepayFilter, qPhone, qNick, qProduct, showOldOrders, today]);
+
+  /** 90일 이전 옛 주문이 몇 건 접혀 있는지 (화면 안내용) */
+  const staleOrderCount = useMemo(
+    () =>
+      (data?.reservations ?? []).filter((reservation) =>
+        isStaleArrival(itemById.get(reservation.itemId)?.arrivalDate ?? "", today),
+      ).length,
+    [data, itemById, today],
+  );
+
+  /** 픽업조회 결과 — 입고일별로 묶어 **최신 입고일이 먼저** */
+  const plGroups = useMemo(() => {
+    const map = new Map<string, PickupLine[]>();
+    for (const line of plResult?.lines ?? []) {
+      const key = line.arrivalDate || "";
+      const list = map.get(key) ?? [];
+      list.push(line);
+      map.set(key, list);
+    }
+    return [...map.entries()]
+      .map(([date, lines]) => ({
+        date,
+        lines,
+        total: lines.filter((line) => line.status !== "cancelled").reduce((sum, line) => sum + line.amount, 0),
+        open: lines.filter((line) => line.status !== "picked" && line.status !== "cancelled" && line.status !== "noshow"),
+      }))
+      .sort((a, b) => compareArrivalDesc(a.date, b.date));
+  }, [plResult]);
+
+  const plOpenLines = useMemo(
+    () =>
+      (plResult?.lines ?? []).filter(
+        (line) => line.status === "waiting" || line.status === "confirmed" || line.status === "ready",
+      ),
+    [plResult],
+  );
+  const plOpenAmount = plOpenLines.reduce((sum, line) => sum + line.amount, 0);
+  const plUnpaidCount = (plResult?.lines ?? []).filter(
+    (line) => !line.prepaid && line.status !== "cancelled",
+  ).length;
+
+  /** 입고일 하나의 픽업 전 주문을 한 번에 픽업 완료로 */
+  function pickupGroup(lines: PickupLine[]) {
+    const ids = lines
+      .filter((line) => line.status !== "picked" && line.status !== "cancelled" && line.status !== "noshow")
+      .map((line) => line.id);
+    if (!ids.length) {
+      setToast("픽업할 주문이 없어요.");
+      return;
+    }
+    if (!window.confirm(`${ids.length}건을 픽업 완료로 바꿀까요?`)) return;
+    void patchPickupLine(ids, { status: "picked" }, "픽업 완료로 바꿨어요");
+  }
 
   const visibleOrderRows = useMemo(() => orderRows.slice(0, pageSize), [orderRows, pageSize]);
 
@@ -995,7 +1220,6 @@ export default function AdminApp() {
   );
   const selectedOrderAmount = selectedOrderRows.reduce((sum, row) => sum + row.amount, 0);
 
-  const today = todayISO();
   const selectionCount = selectedItemList.length;
 
   if (!pin) {
@@ -1053,14 +1277,17 @@ export default function AdminApp() {
           <button className="admin-tab" data-active={tab === "pickup"} onClick={() => setTab("pickup")}>
             픽업 주문
           </button>
+          <button className="admin-tab" data-active={tab === "lookup"} onClick={() => setTab("lookup")}>
+            🔍 픽업조회
+          </button>
           <button className="admin-tab" data-active={tab === "orders"} onClick={() => setTab("orders")}>
             주문목록
           </button>
           <button className="admin-tab" data-active={tab === "contacts"} onClick={() => setTab("contacts")}>
-            단골 연락처
+            연락처
           </button>
           <button className="admin-tab" data-active={tab === "log"} onClick={() => setTab("log")}>
-            알림 기록
+            알림
           </button>
         </div>
       </header>
@@ -1301,9 +1528,9 @@ export default function AdminApp() {
             <>
               <div className="arrival-filter" role="group" aria-label="입고일 선택">
                 <button data-active={arrivalFilter === "all"} onClick={() => setArrivalFilter("all")}>
-                  전체 {orderedItems.length}
+                  전체 {showOldItems ? orderedItems.length : recentItemCount}
                 </button>
-                {arrivalGroups.map((group) => (
+                {shownArrivalGroups.map((group) => (
                   <button
                     key={group.date || "none"}
                     data-active={arrivalFilter === group.date}
@@ -1313,6 +1540,14 @@ export default function AdminApp() {
                   </button>
                 ))}
               </div>
+
+              {oldArrivalGroups.length ? (
+                <button className="old-toggle admin" data-active={showOldItems} onClick={toggleOldItems}>
+                  {showOldItems
+                    ? `90일 이전 지난 품목 ${oldItemCount}개 접기`
+                    : `90일 이전 지난 품목 ${oldItemCount}개 보기`}
+                </button>
+              ) : null}
 
               <div className="select-row">
                 <span className="select-count">
@@ -1477,6 +1712,193 @@ export default function AdminApp() {
                 </section>
               ))}
             </>
+          )}
+        </>
+      ) : null}
+
+      {tab === "lookup" ? (
+        <>
+          <section className="lookup-card pl-card">
+            <h2 className="lookup-title">🔍 뒷4자리 픽업조회</h2>
+            <div className="lookup-bar">
+              <span className="store-badge">충주호암점</span>
+              <input
+                value={plPhone4}
+                onChange={(event) => setPlPhone4(event.target.value.replace(/\D/g, "").slice(0, 4))}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void runPickupLookup(plPhone4);
+                }}
+                placeholder="0000"
+                inputMode="numeric"
+                maxLength={4}
+                aria-label="연락처 뒤 4자리"
+                className="phone4-input"
+              />
+              <button className="search-btn" onClick={() => void runPickupLookup(plPhone4)} disabled={plBusy}>
+                {plBusy ? "조회 중…" : "조회"}
+              </button>
+            </div>
+            <p className="lookup-hint">
+              손님 화면과 <b>같은 저장소</b>를 쓰기 때문에, 여기서 <b>픽업완료·결제완료·노쇼</b>를 바꾸면
+              손님이 조회했을 때 바로 그대로 보여요.
+            </p>
+            {plError ? <p className="error">{plError}</p> : null}
+          </section>
+
+          {plResult ? (
+            plResult.needsNickname ? (
+              <section className="nick-pick">
+                <b>같은 뒷번호를 쓰는 분이 {plResult.nicknameGroups.length}명이에요</b>
+                <p>
+                  닉네임을 고르면 <b>그 손님 주문만</b> 보여요. 손님 화면도 닉네임을 먼저 고르게 되어 있어요.
+                </p>
+                <div className="nick-chips" role="group" aria-label="닉네임 선택">
+                  {plResult.nicknameGroups.map((group) => (
+                    <button
+                      key={group.nickname || "none"}
+                      className="nick-chip"
+                      onClick={() => void runPickupLookup(plResult.phone4, group.nickname)}
+                      disabled={plBusy}
+                    >
+                      {group.nickname || "이름 없이 주문"} <small>{group.count}</small>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            ) : plResult.lines.length === 0 ? (
+              <div className="empty">
+                <span className="big">🧺</span>
+                이 뒷번호로 예약된 물건이 없어요.
+              </div>
+            ) : (
+              <>
+                <div className="pl-summary">
+                  <div className="pl-summary-top">
+                    <b>{plResult.selectedNickname || "이름 없이 주문"} 님</b>
+                    <button className="ghost small" onClick={() => void runPickupLookup(plResult.phone4)} disabled={plBusy}>
+                      {plBusy ? "조회 중…" : "새로고침"}
+                    </button>
+                  </div>
+                  <div className="pl-summary-nums">
+                    <span>
+                      픽업 전 <b>{plOpenLines.length}건</b>
+                    </span>
+                    <span>
+                      금액 <b>{amountText(plOpenAmount)}원</b>
+                    </span>
+                    <span>
+                      미결제 <b>{plUnpaidCount}건</b>
+                    </span>
+                    <span>{plResult.registered ? "🔔 알림 등록됨" : "번호 미등록"}</span>
+                  </div>
+                  {plResult.nicknameGroups.length > 1 ? (
+                    <button className="nick-change" onClick={() => void runPickupLookup(plResult.phone4)} disabled={plBusy}>
+                      닉네임 바꾸기
+                    </button>
+                  ) : null}
+                </div>
+
+                {plGroups.map((group) => (
+                  <section className="ord-card" key={group.date || "none"}>
+                    <div className="ord-head">
+                      <span className="ord-date">{dateHeadLabel(group.date)}</span>
+                      <span className="ord-sum">금액 합계: {amountText(group.total)}원</span>
+                      {group.open.length ? (
+                        <button
+                          className="pl-group-btn"
+                          onClick={() => pickupGroup(group.lines)}
+                          disabled={plRowBusy !== null}
+                        >
+                          이 날짜 모두 픽업
+                        </button>
+                      ) : null}
+                    </div>
+
+                    <div className="pl-lines">
+                      {group.lines.map((line) => (
+                        <div className="pl-row" key={line.id} data-status={line.status}>
+                          <div className="pl-row-top">
+                            <b>{line.name}</b>
+                            <span className="pl-qty">{line.qty}개</span>
+                            <span className="pl-amt">{amountText(line.amount)}원</span>
+                          </div>
+                          <div className="pl-row-mid">
+                            <span className={`pill ${line.status}`}>{ADMIN_STATUS_SHORT[line.status]}</span>
+                            <span className="pl-pay" data-paid={line.prepaid}>
+                              {line.prepaid ? "결제완료" : "미결제"}
+                            </span>
+                          </div>
+                          <div className="pl-actions">
+                            {line.status === "picked" ? (
+                              <button
+                                className="tiny ghost"
+                                onClick={() => void patchPickupLine([line.id], { status: "ready" }, "픽업을 되돌렸어요")}
+                                disabled={plRowBusy !== null}
+                              >
+                                픽업 되돌리기
+                              </button>
+                            ) : (
+                              <button
+                                className="tiny ok"
+                                onClick={() => void patchPickupLine([line.id], { status: "picked" }, "픽업 완료로 바꿨어요")}
+                                disabled={plRowBusy !== null}
+                              >
+                                픽업 완료
+                              </button>
+                            )}
+                            {line.prepaid ? (
+                              <button
+                                className="tiny ghost"
+                                onClick={() => void patchPickupLine([line.id], { paymentStatus: "미결제" }, "미결제로 바꿨어요")}
+                                disabled={plRowBusy !== null}
+                              >
+                                미결제로
+                              </button>
+                            ) : (
+                              <button
+                                className="tiny"
+                                onClick={() =>
+                                  void patchPickupLine([line.id], { paymentStatus: "결제완료" }, "결제 완료로 바꿨어요")
+                                }
+                                disabled={plRowBusy !== null}
+                              >
+                                결제 완료
+                              </button>
+                            )}
+                            {line.status === "noshow" ? (
+                              <button
+                                className="tiny ghost"
+                                onClick={() => void patchPickupLine([line.id], { status: "confirmed" }, "노쇼를 풀었어요")}
+                                disabled={plRowBusy !== null}
+                              >
+                                노쇼 풀기
+                              </button>
+                            ) : (
+                              <button
+                                className="tiny ghost"
+                                onClick={() => void patchPickupLine([line.id], { status: "noshow" }, "노쇼로 바꿨어요")}
+                                disabled={plRowBusy !== null}
+                              >
+                                노쇼
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                ))}
+
+                <p className="lookup-hint muted">
+                  손님이 같은 뒷번호를 쓰는 분이 여럿이면 손님 화면에서도 닉네임을 먼저 고르게 되어 있어요.
+                  손님 번호가 등록돼 있으면({plResult.registered ? "등록됨" : "아직 미등록"}) 입고 알림도 갈 수 있어요.
+                </p>
+              </>
+            )
+          ) : (
+            <p className="lookup-hint" style={{ marginTop: 12 }}>
+              손님이 말한 뒷 4자리를 넣고 <b>조회</b>를 누르면, 그 손님 주문이 입고일별로 나옵니다.
+            </p>
           )}
         </>
       ) : null}
@@ -1648,6 +2070,14 @@ export default function AdminApp() {
                 />
                 <span>선결제 제외</span>
               </label>
+              <label className="ofilter-check">
+                <input
+                  type="checkbox"
+                  checked={showOldOrders}
+                  onChange={(event) => setShowOldOrders(event.target.checked)}
+                />
+                <span>90일 이전 지난 주문 {staleOrderCount}건</span>
+              </label>
             </div>
 
             <div className="ofilter">
@@ -1740,6 +2170,8 @@ export default function AdminApp() {
             <p className="otable-tip">
               제품명·닉네임은 <b>Enter</b> 없이 바로 좁혀집니다. 전화끝은 숫자로 입력하세요. 한 줄 수량{" "}
               <b>10개 이상</b>이면 <b>확인 필요</b>로 붉게 표시됩니다.
+              <br />
+              주문목록은 <b>최신 입고일이 먼저</b> 나오고, 90일 넘은 옛 주문은 기본으로 접혀 있어요. 찾는 번호를 넣으면 옛 주문까지 함께 찾아 줍니다.
             </p>
           </div>
 
