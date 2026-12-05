@@ -39,7 +39,11 @@ export async function POST(request: Request) {
   item.readyAt = now;
   item.updatedAt = now;
 
-  const allTargets = state.reservations.filter((entry) => entry.itemId === itemId && entry.status !== "picked");
+  const allTargets = state.reservations.filter(
+    (entry) =>
+      entry.itemId === itemId &&
+      (entry.status === "waiting" || entry.status === "confirmed" || entry.status === "ready"),
+  );
   const targets = includeWaiting
     ? allTargets
     : allTargets.filter((entry) => entry.status !== "waiting");

@@ -1,0 +1,214 @@
+import type { PickupStatus, Reservation, StoreState } from "./types";
+import type { CsvOrderRow } from "./csvImport";
+
+/**
+ * 주문목록 CSV를 앱 데이터에 반영합니다.
+ *
+ * - 같은 파일을 두 번 올려도 예약이 늘지 않습니다.
+ *   ① 관리자 사이트의 예약 ID(externalId)가 같으면 같은 건
+ *   ② ID가 없으면 상품·뒷번호·닉네임·주문일시가 같으면 같은 건
+ * - 이미 [입고 완료]로 알림을 보낸 건은 CSV가 `예약`이라고 해도 되돌리지 않습니다.
+ * - `취소`·`노쇼`는 그대로 기록하고, 알림·합계에서는 빠집니다.
+ *
+ * 저장소나 시계에 기대지 않는 순수 함수라 테스트에서 그대로 부를 수 있습니다.
+ */
+
+export interface ImportOptions {
+  now: string;
+  nextId: (prefix: string) => string;
+}
+
+export interface ImportCounts {
+  createdItems: number;
+  updatedItems: number;
+  createdReservations: number;
+  updatedReservations: number;
+  unchangedReservations: number;
+  cancelledReservations: number;
+  skippedRows: number;
+  totalRows: number;
+  arrivalDates: string[];
+}
+
+export function itemKey(name: string, arrivalDate: string): string {
+  return `${name.replace(/\s+/g, "").toLowerCase()}|${arrivalDate}`;
+}
+
+const ACTIVE_NOTIFY: PickupStatus[] = ["waiting", "confirmed", "ready"];
+
+export function mergeCsvStatus(current: PickupStatus, incoming: PickupStatus): PickupStatus {
+  if (incoming === "cancelled") return "cancelled";
+  if (current === "cancelled") return incoming;
+  if (incoming === "picked") return "picked";
+  if (current === "picked") return "picked";
+  if (current === "noshow" && incoming !== "ready") return "noshow";
+  if (current === "ready" && (incoming === "waiting" || incoming === "confirmed")) return "ready";
+  return incoming;
+}
+
+function findItem(state: StoreState, name: string, arrivalDate: string) {
+  const key = itemKey(name, arrivalDate);
+  return state.items.find((item) => itemKey(item.name, item.arrivalDate || "") === key);
+}
+
+function findReservation(
+  state: StoreState,
+  itemId: string,
+  row: CsvOrderRow,
+): Reservation | undefined {
+  if (row.externalId) {
+    const byExternal = state.reservations.find((entry) => entry.externalId === row.externalId);
+    if (byExternal) return byExternal;
+  }
+  const sameItem = state.reservations.filter(
+    (entry) => entry.itemId === itemId && entry.phone4 === row.phone4,
+  );
+  const nickname = row.nickname.trim().toLowerCase();
+  const withNick = sameItem.filter((entry) => (entry.nickname ?? "").trim().toLowerCase() === nickname);
+  if (row.orderedAt) {
+    const exact = withNick.find((entry) => entry.orderedAt === row.orderedAt);
+    if (exact) return exact;
+  }
+  if (withNick.length === 1) return withNick[0];
+  if (!nickname) {
+    const noNick = sameItem.filter((entry) => !(entry.nickname ?? "").trim());
+    if (noNick.length === 1) return noNick[0];
+  }
+  return undefined;
+}
+
+export function applyCsvImport(state: StoreState, rows: CsvOrderRow[], opts: ImportOptions): ImportCounts {
+  const counts: ImportCounts = {
+    createdItems: 0,
+    updatedItems: 0,
+    createdReservations: 0,
+    updatedReservations: 0,
+    unchangedReservations: 0,
+    cancelledReservations: 0,
+    skippedRows: 0,
+    totalRows: rows.length,
+    arrivalDates: [],
+  };
+  const touchedItems = new Set<string>();
+
+  for (const row of rows) {
+    const name = row.product.trim().slice(0, 80);
+    if (!name || row.phone4.length !== 4) {
+      counts.skippedRows += 1;
+      continue;
+    }
+
+    let item = findItem(state, name, row.arrivalDate);
+    if (!item) {
+      // 이름이 같고 입고일이 비어 있던 품목이 있으면 그 품목에 날짜를 채워 넣습니다.
+      const blank = state.items.find(
+        (entry) => !entry.arrivalDate && itemKey(entry.name, "") === itemKey(name, ""),
+      );
+      if (blank && row.arrivalDate) {
+        blank.arrivalDate = row.arrivalDate;
+        blank.updatedAt = opts.now;
+        item = blank;
+        counts.updatedItems += 1;
+      }
+    }
+    if (!item) {
+      item = {
+        id: opts.nextId("i"),
+        name,
+        price: 0,
+        arrivalDate: row.arrivalDate,
+        createdAt: opts.now,
+        updatedAt: opts.now,
+      };
+      state.items = [item, ...state.items];
+      counts.createdItems += 1;
+    }
+
+    const unitPrice =
+      row.amount && row.amount > 0 && row.qty > 0 ? Math.round(row.amount / row.qty) : 0;
+    if (unitPrice && !item.price) item.price = unitPrice;
+    if (row.arrivalDate && !item.arrivalDate) item.arrivalDate = row.arrivalDate;
+    item.updatedAt = opts.now;
+    touchedItems.add(item.id);
+    if (!counts.arrivalDates.includes(item.arrivalDate)) counts.arrivalDates.push(item.arrivalDate);
+
+    const existing = findReservation(state, item.id, row);
+    const incomingStatus = row.status;
+
+    if (existing) {
+      const nextStatus = mergeCsvStatus(existing.status, incomingStatus);
+      let changed = false;
+      if (nextStatus !== existing.status) {
+        existing.status = nextStatus;
+        changed = true;
+      }
+      if (row.nickname && existing.nickname !== row.nickname) {
+        existing.nickname = row.nickname;
+        changed = true;
+      }
+      if (row.qty > 0 && existing.qty !== row.qty) {
+        existing.qty = row.qty;
+        changed = true;
+      }
+      if (row.amount !== null && existing.amount !== row.amount) {
+        existing.amount = row.amount;
+        changed = true;
+      }
+      if (row.payment && existing.prepaid !== row.prepaid) {
+        existing.prepaid = row.prepaid;
+        changed = true;
+      }
+      if (row.orderedAt && existing.orderedAt !== row.orderedAt) {
+        existing.orderedAt = row.orderedAt;
+        changed = true;
+      }
+      if (row.pickupAt && existing.pickupAt !== row.pickupAt) {
+        existing.pickupAt = row.pickupAt;
+        changed = true;
+      }
+      if (row.memo && existing.memo !== row.memo) {
+        existing.memo = row.memo;
+        changed = true;
+      }
+      if (row.externalId && existing.externalId !== row.externalId) {
+        existing.externalId = row.externalId;
+        changed = true;
+      }
+      if (changed) {
+        existing.updatedAt = opts.now;
+        counts.updatedReservations += 1;
+      } else {
+        counts.unchangedReservations += 1;
+      }
+      if (existing.status === "cancelled") counts.cancelledReservations += 1;
+      continue;
+    }
+
+    const reservation: Reservation = {
+      id: opts.nextId("r"),
+      itemId: item.id,
+      phone4: row.phone4,
+      qty: row.qty,
+      status: incomingStatus,
+      createdAt: opts.now,
+      updatedAt: opts.now,
+    };
+    if (row.nickname) reservation.nickname = row.nickname;
+    if (row.amount !== null) reservation.amount = row.amount;
+    if (row.payment) reservation.prepaid = row.prepaid;
+    if (row.orderedAt) reservation.orderedAt = row.orderedAt;
+    if (row.pickupAt) reservation.pickupAt = row.pickupAt;
+    if (row.externalId) reservation.externalId = row.externalId;
+    if (row.memo) reservation.memo = row.memo;
+    state.reservations.push(reservation);
+    counts.createdReservations += 1;
+    if (reservation.status === "cancelled") counts.cancelledReservations += 1;
+  }
+
+  return counts;
+}
+
+/** 품목 하나를 알림 대상으로 볼 때 빠지는 예약(취소·픽업완료·노쇼)인지 */
+export function isNotifiable(status: PickupStatus): boolean {
+  return ACTIVE_NOTIFY.includes(status);
+}

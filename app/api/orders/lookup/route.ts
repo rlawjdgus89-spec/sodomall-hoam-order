@@ -11,13 +11,17 @@ function noStore(data: unknown, status = 200): Response {
 
 interface LookupLine {
   id: string;
+  itemId: string;
   name: string;
   price: number;
   qty: number;
   amount: number;
   arrivalDate: string;
+  nickname: string;
+  prepaid: boolean;
   status: PickupStatus;
   itemReady: boolean;
+  orderedAt: string;
 }
 
 /**
@@ -43,27 +47,45 @@ export async function POST(request: Request) {
     const item = state.items.find((entry) => entry.id === reservation.itemId);
     if (!item) continue;
     const status: PickupStatus =
-      reservation.status === "picked" || reservation.status === "ready"
+      reservation.status === "picked" ||
+      reservation.status === "ready" ||
+      reservation.status === "cancelled" ||
+      reservation.status === "noshow"
         ? reservation.status
         : reservation.status === "confirmed" && item.readyAt
           ? "ready"
           : reservation.status;
+    const amount =
+      typeof reservation.amount === "number" ? reservation.amount : Math.max(0, item.price) * reservation.qty;
     lines.push({
       id: reservation.id,
+      itemId: item.id,
       name: item.name,
       price: item.price,
       qty: reservation.qty,
-      amount: item.price * reservation.qty,
+      amount,
       arrivalDate: item.arrivalDate,
+      nickname: reservation.nickname ?? "",
+      prepaid: Boolean(reservation.prepaid),
       status,
       itemReady: Boolean(item.readyAt),
+      orderedAt: reservation.orderedAt ?? reservation.createdAt,
     });
   }
 
-  lines.sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || a.name.localeCompare(b.name, "ko"));
+  lines.sort(
+    (a, b) =>
+      STATUS_ORDER[a.status] - STATUS_ORDER[b.status] ||
+      String(a.arrivalDate).localeCompare(String(b.arrivalDate)) ||
+      a.name.localeCompare(b.name, "ko"),
+  );
 
   const registered = state.customers.some((customer) => customer.phone4 === phone4);
   const now = Date.now();
+  const nicknames = [...new Set(lines.map((line) => line.nickname).filter(Boolean))];
+  const payable = lines.filter(
+    (line) => line.status !== "picked" && line.status !== "cancelled" && line.status !== "noshow",
+  );
   const summary = {
     total: lines.length,
     ready: lines.filter((line) => line.status === "ready").length,
@@ -72,6 +94,8 @@ export async function POST(request: Request) {
     readyAmount: lines
       .filter((line) => line.status === "ready")
       .reduce((sum, line) => sum + line.amount, 0),
+    pickableAmount: payable.reduce((sum, line) => sum + line.amount, 0),
+    nicknames,
     // 화면에서 "입고되면 알려드릴게요" 안내용
     checkedAt: new Date(now).toISOString(),
   };

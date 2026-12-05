@@ -19,6 +19,8 @@ export const STATUS_LABEL: Record<PickupStatus, string> = {
   confirmed: "입고대기",
   ready: "픽업가능",
   picked: "픽업완료",
+  noshow: "노쇼",
+  cancelled: "취소",
 };
 
 /** 손님 화면에서 쓰는 말 */
@@ -27,6 +29,8 @@ export const CUSTOMER_STATUS_LABEL: Record<PickupStatus, string> = {
   confirmed: "입고 기다리는 중",
   ready: "지금 픽업 가능",
   picked: "픽업 완료",
+  noshow: "노쇼",
+  cancelled: "취소됨",
 };
 
 export const CUSTOMER_STATUS_HINT: Record<PickupStatus, string> = {
@@ -34,17 +38,28 @@ export const CUSTOMER_STATUS_HINT: Record<PickupStatus, string> = {
   confirmed: "수량이 확정됐어요. 물건이 들어오면 알림을 보내 드립니다.",
   ready: "입고됐어요! 영업시간 안에 매장에서 찾아가 주세요.",
   picked: "픽업이 끝난 예약이에요.",
+  noshow: "픽업하지 않은 예약이에요. 필요하시면 매장에 문의해 주세요.",
+  cancelled: "취소된 예약이에요.",
 };
 
 export const STATUS_ORDER: Record<PickupStatus, number> = {
   ready: 0,
   confirmed: 1,
   waiting: 2,
-  picked: 3,
+  noshow: 3,
+  picked: 4,
+  cancelled: 5,
 };
 
 export function isPickupStatus(value: unknown): value is PickupStatus {
-  return value === "waiting" || value === "confirmed" || value === "ready" || value === "picked";
+  return (
+    value === "waiting" ||
+    value === "confirmed" ||
+    value === "ready" ||
+    value === "picked" ||
+    value === "noshow" ||
+    value === "cancelled"
+  );
 }
 
 /** 2026-12-05T... → 12/5 (Asia/Seoul) */

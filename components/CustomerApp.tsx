@@ -1,24 +1,28 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CUSTOMER_STATUS_HINT,
   CUSTOMER_STATUS_LABEL,
   STORE,
   formatPrice,
-  prettyArrival,
 } from "@/lib/catalog";
+import { arrivalLabel, arrivalSortKey, isFutureArrival, todayISO } from "@/lib/dates";
 import { formatPhoneInput, normalizePhone } from "@/lib/phone";
 import type { PickupStatus } from "@/lib/types";
 
 interface LookupItem {
   id: string;
+  itemId: string;
   name: string;
   price: number;
   qty: number;
   amount: number;
   arrivalDate: string;
+  nickname: string;
+  prepaid: boolean;
   status: PickupStatus;
+  orderedAt: string;
 }
 
 interface LookupSummary {
@@ -27,11 +31,22 @@ interface LookupSummary {
   upcoming: number;
   picked: number;
   readyAmount: number;
+  pickableAmount: number;
+  nicknames: string[];
 }
 
 const STORAGE_PHONE4 = "hoam.v2.phone4";
 
 type PushState = "idle" | "on" | "denied" | "unsupported" | "error";
+
+const STATUS_RANK: Record<PickupStatus, number> = {
+  ready: 0,
+  confirmed: 1,
+  waiting: 2,
+  noshow: 3,
+  picked: 4,
+  cancelled: 5,
+};
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
@@ -120,6 +135,11 @@ async function ensurePushSubscription(
   }
 }
 
+interface DayGroup {
+  date: string;
+  items: LookupItem[];
+}
+
 export default function CustomerApp() {
   const [phone, setPhone] = useState("");
   const [consent, setConsent] = useState(false);
@@ -134,6 +154,8 @@ export default function CustomerApp() {
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [result, setResult] = useState<{ phone4: string; items: LookupItem[]; summary: LookupSummary } | null>(null);
   const [remembered, setRemembered] = useState(false);
+  const [nickFilter, setNickFilter] = useState("");
+  const [selected, setSelected] = useState<Record<string, true>>({});
 
   const resultRef = useRef<HTMLDivElement | null>(null);
 
@@ -160,6 +182,8 @@ export default function CustomerApp() {
         return;
       }
       setResult({ phone4, items: data.items, summary: data.summary });
+      setNickFilter("");
+      setSelected({});
       requestAnimationFrame(() => {
         resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
       });
@@ -270,15 +294,59 @@ export default function CustomerApp() {
     }
   }
 
+  const nicknames = result?.summary.nicknames ?? [];
+  const visibleItems = useMemo(() => {
+    const items = result?.items ?? [];
+    return nickFilter ? items.filter((item) => item.nickname === nickFilter) : items;
+  }, [result, nickFilter]);
+
+  const groups = useMemo<DayGroup[]>(() => {
+    const map = new Map<string, LookupItem[]>();
+    for (const item of visibleItems) {
+      const key = item.arrivalDate || "";
+      const list = map.get(key) ?? [];
+      list.push(item);
+      map.set(key, list);
+    }
+    return [...map.entries()]
+      .map(([date, items]) => ({
+        date,
+        items: [...items].sort(
+          (a, b) => STATUS_RANK[a.status] - STATUS_RANK[b.status] || a.name.localeCompare(b.name, "ko"),
+        ),
+      }))
+      .sort((a, b) => arrivalSortKey(a.date).localeCompare(arrivalSortKey(b.date)));
+  }, [visibleItems]);
+
+  const selectedItems = useMemo(
+    () => (result?.items ?? []).filter((item) => selected[item.id]),
+    [result, selected],
+  );
+  const selectedAmount = selectedItems.reduce((sum, item) => sum + item.amount, 0);
+  const selectedCount = selectedItems.length;
+  const selectedPrepaid = selectedItems.filter((item) => item.prepaid).length;
+  const today = todayISO();
+
+  function toggleSelected(id: string) {
+    setSelected((prev) => {
+      const next = { ...prev };
+      if (next[id]) delete next[id];
+      else next[id] = true;
+      return next;
+    });
+  }
+
   const statusTone: Record<PickupStatus, string> = {
     ready: "ready",
     confirmed: "confirmed",
     waiting: "waiting",
     picked: "picked",
+    noshow: "noshow",
+    cancelled: "cancelled",
   };
 
   return (
-    <div className="shell">
+    <div className={`shell${selectedCount > 0 ? " has-bar" : ""}`}>
       <header className="hero">
         <div className="hero-top">
           <span className="addr">📍 {STORE.address}</span>
@@ -433,7 +501,7 @@ export default function CustomerApp() {
               {result.summary.ready > 0 ? (
                 <>
                   <b>지금 픽업 가능 {result.summary.ready}건</b>
-                  <span>{formatPrice(result.summary.readyAmount)}</span>
+                  <span>{formatPrice(result.summary.readyAmount) || "선결제"}</span>
                 </>
               ) : result.summary.total === 0 ? (
                 <span>아직 예약된 물건이 없어요.</span>
@@ -453,28 +521,100 @@ export default function CustomerApp() {
                 카톡방 댓글로 예약하셨다면 잠시 뒤 다시 확인해 주세요.
               </div>
             ) : (
-              result.items.map((item) => (
-                <article className="pick" data-status={statusTone[item.status]} key={item.id}>
-                  <div className="pick-top">
-                    <span className="pick-name">{item.name}</span>
-                    <span className={`badge ${statusTone[item.status]}`}>{CUSTOMER_STATUS_LABEL[item.status]}</span>
+              <>
+                {nicknames.length > 1 ? (
+                  <div className="nick-chips" role="group" aria-label="닉네임 선택">
+                    <span className="nick-chips-label">같은 뒷번호 {nicknames.length}명</span>
+                    <button
+                      className="nick-chip"
+                      data-active={nickFilter === ""}
+                      onClick={() => setNickFilter("")}
+                    >
+                      전체 {result.items.length}
+                    </button>
+                    {nicknames.map((nickname) => (
+                      <button
+                        key={nickname}
+                        className="nick-chip"
+                        data-active={nickFilter === nickname}
+                        onClick={() => setNickFilter(nickname)}
+                      >
+                        {nickname}{" "}
+                        <small>{result.items.filter((item) => item.nickname === nickname).length}</small>
+                      </button>
+                    ))}
                   </div>
-                  <div className="pick-meta">
-                    <span>
-                      {item.qty}개{item.price ? ` · ${formatPrice(item.amount)}` : ""}
-                    </span>
-                    {item.arrivalDate ? <span>입고 예정 {prettyArrival(item.arrivalDate)}</span> : null}
-                  </div>
-                  {item.status === "ready" || item.status === "confirmed" ? (
-                    <p className="pick-hint">{CUSTOMER_STATUS_HINT[item.status]}</p>
-                  ) : null}
-                </article>
-              ))
-            )}
+                ) : null}
 
-            <button className="ghost small" onClick={() => void runLookup(result.phone4)} disabled={lookupBusy}>
-              {lookupBusy ? "확인 중…" : "새로고침"}
-            </button>
+                <p className="select-hint">가져갈 물건을 체크하면 아래에 합계가 나와요.</p>
+
+                {groups.map((group) => {
+                  const readyCount = group.items.filter((item) => item.status === "ready").length;
+                  return (
+                    <section className="day-group" key={group.date || "none"}>
+                      <div className="day-head">
+                        <b>
+                          {group.date ? `${arrivalLabel(group.date)} 입고` : "입고일 미정"}
+                          {group.date && isFutureArrival(group.date, today) ? (
+                            <span className="day-sub">예정</span>
+                          ) : null}
+                        </b>
+                        {readyCount ? <span className="day-ready">지금 픽업 가능 {readyCount}건</span> : null}
+                      </div>
+
+                      {group.items.map((item) => {
+                        const selectable =
+                          item.status !== "picked" &&
+                          item.status !== "cancelled" &&
+                          item.status !== "noshow";
+                        const checked = Boolean(selected[item.id]);
+                        return (
+                          <label
+                            className="pick pick-check"
+                            data-status={statusTone[item.status]}
+                            data-checked={checked}
+                            data-disabled={!selectable}
+                            key={item.id}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={!selectable}
+                              onChange={() => toggleSelected(item.id)}
+                              aria-label={`${item.name} 선택`}
+                            />
+                            <div className="pick-body">
+                              <div className="pick-top">
+                                <span className="pick-name">{item.name}</span>
+                                <span className={`badge ${statusTone[item.status]}`}>
+                                  {CUSTOMER_STATUS_LABEL[item.status]}
+                                </span>
+                              </div>
+                              <div className="pick-meta">
+                                <span>
+                                  {item.qty}개
+                                  {item.amount > 0 ? ` · ${formatPrice(item.amount)}` : ""}
+                                  {item.prepaid ? " · 선결제" : ""}
+                                </span>
+                                {item.nickname ? <span>{item.nickname}</span> : null}
+                                <span>뒷번호 {result.phone4}</span>
+                              </div>
+                              {item.status === "ready" || item.status === "confirmed" ? (
+                                <p className="pick-hint">{CUSTOMER_STATUS_HINT[item.status]}</p>
+                              ) : null}
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </section>
+                  );
+                })}
+
+                <button className="ghost small" onClick={() => void runLookup(result.phone4)} disabled={lookupBusy}>
+                  {lookupBusy ? "확인 중…" : "새로고침"}
+                </button>
+              </>
+            )}
           </div>
         ) : null}
       </section>
@@ -486,6 +626,23 @@ export default function CustomerApp() {
         <br />
         번호는 입고·픽업 알림과 픽업 확인에만 씁니다. 등록 해지·삭제는 매장에 말씀해 주세요.
       </footer>
+
+      {selectedCount > 0 ? (
+        <div className="pick-bar" role="status">
+          <div className="pick-bar-inner">
+            <div className="pick-bar-copy">
+              <b>총 {formatPrice(selectedAmount) || "0원"}</b>
+              <span>
+                {selectedCount}건 선택
+                {selectedPrepaid ? ` · 선결제 ${selectedPrepaid}건 포함` : ""}
+              </span>
+            </div>
+            <button className="pick-bar-clear" onClick={() => setSelected({})}>
+              선택 해제
+            </button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -9,11 +9,19 @@
  */
 
 /** 예약 한 줄의 진행 상태 */
-export type PickupStatus = "waiting" | "confirmed" | "ready" | "picked";
+export type PickupStatus =
+  | "waiting"
+  | "confirmed"
+  | "ready"
+  | "picked"
+  | "noshow"
+  | "cancelled";
 // waiting    = 예약대기  (카톡 예약 접수, 수량 확정 전)
 // confirmed  = 입고대기  (수량 확정, 물건 들어오길 기다리는 중)
 // ready      = 픽업가능  (입고 완료 · 알림 발송)
 // picked     = 픽업완료
+// noshow     = 노쇼      (입고됐는데 픽업하지 않음 — 알림 대상 아님)
+// cancelled  = 취소      (예약 취소 — 알림·합계에서 제외)
 
 /**
  * 알림 전송 실패 한 건의 원인.
@@ -49,13 +57,13 @@ export interface Customer {
   pushSubscriptions: PushSubscriptionRecord[];
 }
 
-/** 카톡 주문표의 품목 하나 (입고 예정일 단위) */
+/** 카톡 주문표 또는 주문목록 CSV의 품목 하나 (입고 예정일 단위) */
 export interface PickupItem {
   id: string;
   name: string;
   /** 판매가(원). 모르면 0 */
   price: number;
-  /** 입고 예정일 표기. 예) "12/9", "2026-12-09" */
+  /** 입고 예정일 `YYYY-MM-DD`. 미정이면 빈 값. (예전 데이터의 "12/9" 표기도 그대로 읽습니다) */
   arrivalDate: string;
   /** 사장님이 [입고 완료 · 알림 보내기]를 누른 시각 */
   readyAt?: string;
@@ -70,6 +78,20 @@ export interface Reservation {
   phone4: string;
   qty: number;
   status: PickupStatus;
+  /** 예약자 닉네임 (카톡·당근 주문 이름). 같은 뒷번호가 여럿일 때 구분용 */
+  nickname?: string;
+  /** 이 줄의 결제 금액(원). 선결제면 0일 수 있습니다 */
+  amount?: number;
+  /** 선결제(미리 결제) 여부 */
+  prepaid?: boolean;
+  /** 주문일시 (ISO) */
+  orderedAt?: string;
+  /** 픽업일시 (ISO) */
+  pickupAt?: string;
+  /** 주문목록 CSV의 예약 ID — 같은 파일을 다시 올려도 중복되지 않게 하는 열쇠 */
+  externalId?: string;
+  /** 사장님 메모 */
+  memo?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -77,7 +99,11 @@ export interface Reservation {
 export interface PushLog {
   id: string;
   itemId: string;
+  /** 여러 품목을 한 번에 보낸 기록이면 함께 보낸 품목 ID들 */
+  itemIds?: string[];
   itemName: string;
+  /** 이번 발송으로 알림을 받은 손님 수(손님 1명 = 1통) */
+  customers?: number;
   /** 알림을 받은 손님 수 */
   sent: number;
   /** 알림을 켜지 않은 손님 수 (번호는 등록했는데 알림 꺼짐) */

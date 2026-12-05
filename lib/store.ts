@@ -1,7 +1,8 @@
 import { promises as fs } from "fs";
 import os from "os";
 import path from "path";
-import type { StoreState } from "./types";
+import { normalizeArrivalDate } from "./dates";
+import type { PickupItem, StoreState } from "./types";
 
 /**
  * 저장소
@@ -46,6 +47,19 @@ export function newId(prefix: string): string {
   return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function normalizeItems(raw: unknown): PickupItem[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((entry): entry is PickupItem => Boolean(entry) && typeof entry === "object")
+    .map((item) => {
+      // 예전에 "12/9"로 저장한 입고일을 `YYYY-MM-DD` 한 모양으로 맞춥니다.
+      if (typeof item.arrivalDate === "string" && item.arrivalDate && !/^\d{4}-\d{2}-\d{2}$/.test(item.arrivalDate)) {
+        return { ...item, arrivalDate: normalizeArrivalDate(item.arrivalDate) };
+      }
+      return item;
+    });
+}
+
 function normalize(raw: unknown): StoreState {
   const base = emptyState();
   if (!raw || typeof raw !== "object") return base;
@@ -61,7 +75,7 @@ function normalize(raw: unknown): StoreState {
   return {
     version: 2,
     customers: Array.isArray(value.customers) ? value.customers : [],
-    items: Array.isArray(value.items) ? value.items : [],
+    items: normalizeItems(value.items),
     reservations: Array.isArray(value.reservations) ? value.reservations : [],
     pushLogs: Array.isArray(value.pushLogs) ? value.pushLogs : [],
     seq: typeof value.seq === "number" && value.seq > 0 ? value.seq : 1,

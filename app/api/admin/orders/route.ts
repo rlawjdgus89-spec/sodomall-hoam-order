@@ -1,5 +1,6 @@
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { isPickupStatus } from "@/lib/catalog";
+import { normalizeArrivalDate } from "@/lib/dates";
 import { vapidSource } from "@/lib/push";
 import { getState, newId, saveState, storageMode } from "@/lib/store";
 import type { PickupItem, Reservation } from "@/lib/types";
@@ -48,6 +49,8 @@ interface IncomingLine {
   phone4?: string;
   qty?: number;
   status?: string;
+  nickname?: string;
+  amount?: number;
 }
 
 interface IncomingItem {
@@ -90,7 +93,7 @@ export async function POST(request: Request) {
     const name = String(rawItem.name ?? "").trim().slice(0, 80);
     if (!name) continue;
     const price = Math.max(0, Math.min(10_000_000, Math.floor(Number(rawItem.price ?? 0)) || 0));
-    const arrivalDate = String(rawItem.arrivalDate ?? "").trim().slice(0, 20);
+    const arrivalDate = normalizeArrivalDate(String(rawItem.arrivalDate ?? ""));
 
     const lookup = itemKey(name);
     let item: PickupItem | undefined = state.items.find(
@@ -126,6 +129,11 @@ export async function POST(request: Request) {
         phone4: String(line.phone4 ?? "").replace(/\D/g, "").slice(-4),
         qty: Math.floor(Number(line.qty ?? 1)),
         status: line.status === "confirmed" ? ("confirmed" as const) : ("waiting" as const),
+        nickname: String(line.nickname ?? "").trim().slice(0, 30),
+        amount:
+          line.amount !== undefined && Number.isFinite(Number(line.amount))
+            ? Math.max(0, Math.floor(Number(line.amount)))
+            : undefined,
       }))
       .filter((line) => line.phone4.length === 4 && Number.isFinite(line.qty) && line.qty > 0 && line.qty <= 9999);
 
@@ -148,11 +156,14 @@ export async function POST(request: Request) {
         const target = dropped.find((r) => r.phone4 === line.phone4 && r.status === line.status);
         if (target) {
           target.qty = line.qty;
+          if (line.nickname) target.nickname = line.nickname;
+          if (line.amount !== undefined) target.amount = line.amount;
+          else if (price > 0) target.amount = price * line.qty;
           target.updatedAt = now;
           state.reservations.push(target);
           updatedReservations += 1;
         } else {
-          state.reservations.push({
+          const created: Reservation = {
             id: newId("r"),
             itemId,
             phone4: line.phone4,
@@ -160,7 +171,11 @@ export async function POST(request: Request) {
             status: line.status,
             createdAt: now,
             updatedAt: now,
-          });
+          };
+          if (line.nickname) created.nickname = line.nickname;
+          if (line.amount !== undefined) created.amount = line.amount;
+          else if (price > 0) created.amount = price * line.qty;
+          state.reservations.push(created);
           createdReservations += 1;
         }
       }
@@ -175,10 +190,13 @@ export async function POST(request: Request) {
             continue;
           }
           target.qty += line.qty;
+          if (line.nickname) target.nickname = line.nickname;
+          if (line.amount !== undefined) target.amount = (target.amount ?? 0) + line.amount;
+          else if (price > 0) target.amount = price * target.qty;
           target.updatedAt = now;
           updatedReservations += 1;
         } else {
-          state.reservations.push({
+          const created: Reservation = {
             id: newId("r"),
             itemId,
             phone4: line.phone4,
@@ -186,7 +204,11 @@ export async function POST(request: Request) {
             status: line.status,
             createdAt: now,
             updatedAt: now,
-          });
+          };
+          if (line.nickname) created.nickname = line.nickname;
+          if (line.amount !== undefined) created.amount = line.amount;
+          else if (price > 0) created.amount = price * line.qty;
+          state.reservations.push(created);
           createdReservations += 1;
         }
       }
@@ -208,28 +230,40 @@ export async function POST(request: Request) {
   });
 }
 
-/** 예약 한 줄 상태 바꾸기 (픽업 완료 체크 등) */
+/** 예약 한 줄(또는 여러 건)의 상태 바꾸기 (픽업 완료 체크 등) */
 export async function PATCH(request: Request) {
   if (!isAdmin(request)) return unauthorized();
 
-  let body: { reservationId?: string; status?: string };
+  let body: { reservationId?: string; reservationIds?: string[]; status?: string };
   try {
     body = (await request.json()) as typeof body;
   } catch {
     return noStore({ error: "요청을 읽지 못했어요." }, 400);
   }
-  if (!body.reservationId || !isPickupStatus(body.status)) {
+  const ids = [
+    ...(body.reservationId ? [String(body.reservationId)] : []),
+    ...(Array.isArray(body.reservationIds) ? body.reservationIds.map(String) : []),
+  ].filter(Boolean);
+  if (!ids.length || !isPickupStatus(body.status)) {
     return noStore({ error: "바꿀 상태를 확인해 주세요." }, 400);
   }
+  if (ids.length > 500) return noStore({ error: "한 번에 500건까지만 바꿀 수 있어요." }, 400);
 
   const state = await getState();
-  const reservation = state.reservations.find((entry) => entry.id === body.reservationId);
-  if (!reservation) return noStore({ error: "예약을 찾지 못했어요." }, 404);
+  const now = new Date().toISOString();
+  const updated: Reservation[] = [];
+  for (const id of new Set(ids)) {
+    const reservation = state.reservations.find((entry) => entry.id === id);
+    if (!reservation) continue;
+    reservation.status = body.status;
+    reservation.updatedAt = now;
+    if (body.status === "picked" && !reservation.pickupAt) reservation.pickupAt = now;
+    updated.push(reservation);
+  }
+  if (!updated.length) return noStore({ error: "예약을 찾지 못했어요." }, 404);
 
-  reservation.status = body.status;
-  reservation.updatedAt = new Date().toISOString();
   await saveState(state);
-  return noStore({ ok: true, reservation });
+  return noStore({ ok: true, updated: updated.length, reservations: updated });
 }
 
 /** 예약 한 줄 또는 품목 통째로 지우기 */
