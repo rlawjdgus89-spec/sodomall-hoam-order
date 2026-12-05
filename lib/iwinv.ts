@@ -215,7 +215,11 @@ export async function iwinvLogin(
   } | null;
 
   if (res.status === 401 || res.status === 400) {
-    throw new IwinvError("auth", "소도몰 지점 아이디·비밀번호가 맞지 않아요.", res.status);
+    throw new IwinvError(
+      "auth",
+      `소도몰 지점 아이디·비밀번호가 맞지 않아요. [debug ${res.status}] ${String((body as { detail?: string } | null)?.detail ?? "").slice(0, 120)}`,
+      res.status,
+    );
   }
   if (!res.ok) {
     throw new IwinvError("http", body?.detail || `소도몰 장부가 응답하지 않아요 (HTTP ${res.status})`, res.status);
