@@ -1537,6 +1537,13 @@ a {
   gap: 6px;
 }
 
+.select-actions .mini {
+  flex: 0 0 auto;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
 .arrival-block {
   margin-top: 14px;
 }
@@ -1555,6 +1562,7 @@ a {
 }
 
 .arrival-head .mini {
+  flex: 0 0 auto;
   padding: 6px 9px;
   font-size: 11px;
 }
