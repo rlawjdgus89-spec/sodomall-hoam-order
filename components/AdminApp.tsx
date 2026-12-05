@@ -1398,6 +1398,9 @@ export default function AdminApp() {
                 />
                 <span>선결제 제외</span>
               </label>
+            </div>
+
+            <div className="ofilter">
               <input
                 className="ofilter-input"
                 value={qPhone}
@@ -1413,16 +1416,16 @@ export default function AdminApp() {
                 placeholder="닉네임 검색"
                 aria-label="닉네임 검색"
               />
-            </div>
-
-            <div className="ofilter">
               <input
-                className="ofilter-input wide"
+                className="ofilter-input"
                 value={qProduct}
                 onChange={(event) => setQProduct(event.target.value)}
                 placeholder="제품명 검색"
                 aria-label="제품명 검색"
               />
+            </div>
+
+            <div className="ofilter">
               <label className="ofilter-size">
                 표시
                 <select value={pageSize} onChange={(event) => setPageSize(Number(event.target.value))}>

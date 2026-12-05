@@ -2251,6 +2251,10 @@ a {
 
 .result-foot .ghost {
   flex: 0 0 auto;
+  width: auto;
+  margin-top: 0;
+  padding: 0 14px;
+  white-space: nowrap;
 }
 
 /* ---------- 사장님: 머리글 ---------- */
@@ -2281,7 +2285,7 @@ a {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin-bottom: 7px;
+  margin-bottom: 6px;
 }
 
 .ofilter-label {
@@ -2295,11 +2299,11 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 6px 9px;
+  padding: 6px 8px;
   border: 1px solid var(--line);
   border-radius: 9px;
   background: #fff;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 700;
   color: #3a443f;
   cursor: pointer;
@@ -2315,19 +2319,24 @@ a {
 }
 
 .ofilter-input {
-  flex: 1 1 120px;
+  flex: 1 1 96px;
   min-width: 0;
   height: 38px;
-  padding: 0 10px;
+  padding: 0 9px;
   border: 1px solid var(--line);
   border-radius: 9px;
   background: #fff;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
 }
 
-.ofilter-input.wide {
-  flex: 2 1 150px;
+.ofilter .mini {
+  flex: 0 0 auto;
+  height: 38px;
+  padding: 0 13px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  white-space: nowrap;
 }
 
 .ofilter-input:focus {
@@ -2347,7 +2356,7 @@ a {
 }
 
 .ofilter-size select {
-  height: 38px;
+  height: 36px;
   padding: 0 6px;
   border: 1px solid var(--line);
   border-radius: 9px;
@@ -2371,12 +2380,12 @@ a {
 
 .act-btn {
   flex: 0 0 auto;
-  padding: 9px 11px;
+  padding: 8px 10px;
   border-radius: 9px;
   border: 1.5px solid var(--brand);
   background: #fff;
   color: var(--brand-dark);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 800;
   white-space: nowrap;
 }
