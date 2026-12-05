@@ -1,9 +1,10 @@
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { isPickupStatus } from "@/lib/catalog";
 import { normalizeArrivalDate } from "@/lib/dates";
+import { applyReservationEdit, type ReservationPatch } from "@/lib/orders";
 import { vapidSource } from "@/lib/push";
 import { getState, newId, saveState, storageMode } from "@/lib/store";
-import type { PickupItem, Reservation } from "@/lib/types";
+import type { PaymentStatus, PickupItem, PickupStatus, Reservation } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -230,24 +231,54 @@ export async function POST(request: Request) {
   });
 }
 
-/** 예약 한 줄(또는 여러 건)의 상태 바꾸기 (픽업 완료 체크 등) */
+/** 예약 한 줄(또는 여러 건) 고치기 — 상태 · 결제상태 · 메모
+ *
+ * POST body 예)
+ *   { reservationIds: ["r1","r2"], status: "picked" }        픽업
+ *   { reservationIds: ["r1"], paymentStatus: "결제완료" }     결제완료 / 미결제
+ *   { reservationId: "r1", memo: "생일선물" }                메모 저장 (""이면 지우기)
+ */
 export async function PATCH(request: Request) {
   if (!isAdmin(request)) return unauthorized();
 
-  let body: { reservationId?: string; reservationIds?: string[]; status?: string };
+  let body: {
+    reservationId?: string;
+    reservationIds?: string[];
+    status?: string;
+    paymentStatus?: string;
+    memo?: string;
+  };
   try {
     body = (await request.json()) as typeof body;
   } catch {
     return noStore({ error: "요청을 읽지 못했어요." }, 400);
   }
+
   const ids = [
     ...(body.reservationId ? [String(body.reservationId)] : []),
     ...(Array.isArray(body.reservationIds) ? body.reservationIds.map(String) : []),
   ].filter(Boolean);
-  if (!ids.length || !isPickupStatus(body.status)) {
-    return noStore({ error: "바꿀 상태를 확인해 주세요." }, 400);
-  }
+  if (!ids.length) return noStore({ error: "바꿀 주문을 골라 주세요." }, 400);
   if (ids.length > 500) return noStore({ error: "한 번에 500건까지만 바꿀 수 있어요." }, 400);
+
+  const patch: ReservationPatch = {};
+  if (body.status !== undefined) {
+    if (!isPickupStatus(body.status)) return noStore({ error: "바꿀 상태를 확인해 주세요." }, 400);
+    patch.status = body.status as PickupStatus;
+  }
+  if (body.paymentStatus !== undefined) {
+    if (body.paymentStatus !== "미결제" && body.paymentStatus !== "결제완료") {
+      return noStore({ error: "결제 상태는 미결제·결제완료 둘 중 하나예요." }, 400);
+    }
+    patch.paymentStatus = body.paymentStatus as PaymentStatus;
+  }
+  if (body.memo !== undefined) {
+    if (typeof body.memo !== "string") return noStore({ error: "메모를 확인해 주세요." }, 400);
+    patch.memo = body.memo;
+  }
+  if (patch.status === undefined && patch.paymentStatus === undefined && patch.memo === undefined) {
+    return noStore({ error: "바꿀 값을 골라 주세요." }, 400);
+  }
 
   const state = await getState();
   const now = new Date().toISOString();
@@ -255,25 +286,41 @@ export async function PATCH(request: Request) {
   for (const id of new Set(ids)) {
     const reservation = state.reservations.find((entry) => entry.id === id);
     if (!reservation) continue;
-    reservation.status = body.status;
-    reservation.updatedAt = now;
-    if (body.status === "picked" && !reservation.pickupAt) reservation.pickupAt = now;
-    updated.push(reservation);
+    if (applyReservationEdit(reservation, patch, now)) updated.push(reservation);
   }
-  if (!updated.length) return noStore({ error: "예약을 찾지 못했어요." }, 404);
+  if (!updated.length) {
+    const found = state.reservations.some((entry) => ids.includes(entry.id));
+    if (found) return noStore({ ok: true, updated: 0, reservations: [] });
+    return noStore({ error: "예약을 찾지 못했어요." }, 404);
+  }
 
   await saveState(state);
   return noStore({ ok: true, updated: updated.length, reservations: updated });
 }
 
-/** 예약 한 줄 또는 품목 통째로 지우기 */
+/** 예약 여러 줄 한 번에 지우기 — `?reservationIds=r1,r2` */
 export async function DELETE(request: Request) {
   if (!isAdmin(request)) return unauthorized();
 
   const url = new URL(request.url);
   const reservationId = url.searchParams.get("reservationId");
   const itemId = url.searchParams.get("itemId");
+  const manyIds = (url.searchParams.get("reservationIds") ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
   const state = await getState();
+
+  if (manyIds.length) {
+    if (manyIds.length > 500) return noStore({ error: "한 번에 500건까지만 지울 수 있어요." }, 400);
+    const remove = new Set(manyIds);
+    const before = state.reservations.length;
+    state.reservations = state.reservations.filter((entry) => !remove.has(entry.id));
+    const removed = before - state.reservations.length;
+    if (!removed) return noStore({ error: "지울 주문을 찾지 못했어요." }, 404);
+    await saveState(state);
+    return noStore({ ok: true, removed });
+  }
 
   if (reservationId) {
     const before = state.reservations.length;

@@ -2,7 +2,8 @@ import { promises as fs } from "fs";
 import os from "os";
 import path from "path";
 import { normalizeArrivalDate } from "./dates";
-import type { PickupItem, StoreState } from "./types";
+import { normalizeReservation } from "./orders";
+import type { PickupItem, Reservation, StoreState } from "./types";
 
 /**
  * 저장소
@@ -60,6 +61,17 @@ function normalizeItems(raw: unknown): PickupItem[] {
     });
 }
 
+function normalizeReservations(raw: unknown): Reservation[] {
+  if (!Array.isArray(raw)) return [];
+  const list: Reservation[] = [];
+  for (const entry of raw) {
+    // 예전 기록에는 결제상태·픽업일시 칸이 없습니다 — prepaid로 채워 읽습니다.
+    const reservation = normalizeReservation(entry);
+    if (reservation) list.push(reservation);
+  }
+  return list;
+}
+
 function normalize(raw: unknown): StoreState {
   const base = emptyState();
   if (!raw || typeof raw !== "object") return base;
@@ -76,7 +88,7 @@ function normalize(raw: unknown): StoreState {
     version: 2,
     customers: Array.isArray(value.customers) ? value.customers : [],
     items: normalizeItems(value.items),
-    reservations: Array.isArray(value.reservations) ? value.reservations : [],
+    reservations: normalizeReservations(value.reservations),
     pushLogs: Array.isArray(value.pushLogs) ? value.pushLogs : [],
     seq: typeof value.seq === "number" && value.seq > 0 ? value.seq : 1,
     vapid:

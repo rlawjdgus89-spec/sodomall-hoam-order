@@ -1,12 +1,20 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { STATUS_LABEL, formatPrice, shortDate, shortDateTime, timeAgo } from "@/lib/catalog";
+import { STATUS_LABEL, amountText, compactDateTime, formatPrice, shortDate, shortDateTime, timeAgo } from "@/lib/catalog";
 import { arrivalLabel, arrivalSortKey, isFutureArrival, todayISO } from "@/lib/dates";
 import { decodeCsvBytes, describeCsvParse, parseOrderCsv, type CsvParseResult } from "@/lib/csvImport";
 import { planBatchNotify } from "@/lib/batchNotify";
 import { describeParse, parseOrdersText, type ParseResult } from "@/lib/orderText";
-import type { PickupItem, PickupStatus, PushLog, Reservation } from "@/lib/types";
+import {
+  ADMIN_STATUS_SHORT,
+  STATUS_FILTERS,
+  isHighQty,
+  paymentOf,
+  statusMatchesFilter,
+  type StatusFilterKey,
+} from "@/lib/orders";
+import type { PaymentStatus, PickupItem, PickupStatus, PushLog, Reservation } from "@/lib/types";
 
 type Tab = "pickup" | "orders" | "contacts" | "log";
 type ArrivalFilter = "all" | string;
@@ -89,12 +97,16 @@ export default function AdminApp() {
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchNote, setBatchNote] = useState<string | null>(null);
 
-  const [orderQuery, setOrderQuery] = useState("");
-  const [orderStatusFilter, setOrderStatusFilter] = useState<"all" | "active" | "ready" | "picked" | "closed">(
-    "all",
-  );
+  const [statusFilters, setStatusFilters] = useState<StatusFilterKey[]>([]);
+  const [prepayFilter, setPrepayFilter] = useState<"all" | "only" | "exclude">("all");
+  const [qPhone, setQPhone] = useState("");
+  const [qNick, setQNick] = useState("");
+  const [qProduct, setQProduct] = useState("");
+  const [pageSize, setPageSize] = useState(50);
   const [selectedReservations, setSelectedReservations] = useState<Record<string, true>>({});
   const [pickupBusy, setPickupBusy] = useState(false);
+  const [memoDraft, setMemoDraft] = useState<Record<string, string>>({});
+  const [memoBusy, setMemoBusy] = useState<string | null>(null);
 
   const [customers, setCustomers] = useState<CustomerRow[]>([]);
   const [customerStats, setCustomerStats] = useState({ total: 0, subscribed: 0 });
@@ -488,19 +500,20 @@ export default function AdminApp() {
     );
   }
 
-  async function pickupSelected() {
+  async function bulkStatus(status: PickupStatus, label: string) {
     if (!pin) return;
     const ids = Object.keys(selectedReservations);
-    if (!ids.length) return;
-    const rows = (data?.reservations ?? []).filter((reservation) => selectedReservations[reservation.id]);
-    const amount = rows.reduce((sum, row) => sum + amountOf(row, itemById.get(row.itemId)), 0);
-    if (!window.confirm(`선택한 ${ids.length}건을 픽업 완료로 바꿀까요? (${formatPrice(amount) || "0원"})`)) return;
+    if (!ids.length) {
+      setToast("바꿀 주문을 먼저 체크해 주세요.");
+      return;
+    }
+    if (!window.confirm(`선택한 ${ids.length}건을 '${label}'로 바꿀까요?`)) return;
     setPickupBusy(true);
     try {
       const res = await fetch("/api/admin/orders", {
         method: "PATCH",
         headers: { "Content-Type": "application/json", "x-admin-pin": pin },
-        body: JSON.stringify({ reservationIds: ids, status: "picked" }),
+        body: JSON.stringify({ reservationIds: ids, status }),
       });
       const result = (await res.json()) as { ok?: boolean; error?: string; updated?: number };
       if (!res.ok || !result.ok) {
@@ -508,13 +521,218 @@ export default function AdminApp() {
         return;
       }
       setSelectedReservations({});
-      setToast(`픽업 완료 ${result.updated ?? ids.length}건`);
+      setToast(`${label} ${result.updated ?? ids.length}건`);
       void load(pin);
     } catch {
       setToast("연결을 확인해 주세요.");
     } finally {
       setPickupBusy(false);
     }
+  }
+
+  async function bulkPayment(paymentStatus: PaymentStatus) {
+    if (!pin) return;
+    const ids = Object.keys(selectedReservations);
+    if (!ids.length) {
+      setToast("바꿀 주문을 먼저 체크해 주세요.");
+      return;
+    }
+    if (!window.confirm(`선택한 ${ids.length}건을 '${paymentStatus}'로 바꿀까요?`)) return;
+    setPickupBusy(true);
+    try {
+      const res = await fetch("/api/admin/orders", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "x-admin-pin": pin },
+        body: JSON.stringify({ reservationIds: ids, paymentStatus }),
+      });
+      const result = (await res.json()) as { ok?: boolean; error?: string; updated?: number };
+      if (!res.ok || !result.ok) {
+        setToast(result.error ?? "바꾸지 못했어요.");
+        return;
+      }
+      setSelectedReservations({});
+      setToast(`${paymentStatus} ${result.updated ?? ids.length}건`);
+      void load(pin);
+    } catch {
+      setToast("연결을 확인해 주세요.");
+    } finally {
+      setPickupBusy(false);
+    }
+  }
+
+  async function deleteSelected() {
+    if (!pin) return;
+    const ids = Object.keys(selectedReservations);
+    if (!ids.length) {
+      setToast("지울 주문을 먼저 체크해 주세요.");
+      return;
+    }
+    if (!window.confirm(`선택한 ${ids.length}건을 지울까요? 되돌릴 수 없어요.`)) return;
+    setPickupBusy(true);
+    let removed = 0;
+    try {
+      for (let i = 0; i < ids.length; i += 200) {
+        const chunk = ids.slice(i, i + 200);
+        const res = await fetch(`/api/admin/orders?reservationIds=${encodeURIComponent(chunk.join(","))}`, {
+          method: "DELETE",
+          headers: { "x-admin-pin": pin },
+        });
+        const data = (await res.json()) as { ok?: boolean; removed?: number; error?: string };
+        if (!res.ok || !data.ok) {
+          setToast(data.error ?? "지우지 못했어요.");
+          break;
+        }
+        removed += data.removed ?? 0;
+      }
+      setSelectedReservations({});
+      if (removed) setToast(`${removed}건 지웠어요`);
+      void load(pin);
+    } catch {
+      setToast("연결을 확인해 주세요.");
+    } finally {
+      setPickupBusy(false);
+    }
+  }
+
+  /** 체크한 주문의 품목을 입고 완료로 바꾸고 예약 손님에게 알림 */
+  async function notifySelected() {
+    if (!pin) return;
+    const rows = (data?.reservations ?? []).filter((reservation) => selectedReservations[reservation.id]);
+    const itemIds = [...new Set(rows.map((row) => row.itemId))];
+    if (!itemIds.length) {
+      setToast("알림 보낼 주문을 먼저 체크해 주세요.");
+      return;
+    }
+    if (
+      !window.confirm(
+        `체크한 주문의 품목 ${itemIds.length}개를 입고 완료로 바꾸고, 예약 손님에게 알림을 보낼까요?`,
+      )
+    ) {
+      return;
+    }
+    setPickupBusy(true);
+    try {
+      const res = await fetch("/api/admin/push/notify-batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-admin-pin": pin },
+        body: JSON.stringify({ itemIds, includeWaiting }),
+      });
+      const result = (await res.json()) as { ok?: boolean; error?: string; message?: string };
+      if (!res.ok || !result.ok) {
+        setToast(result.error ?? "알림을 보내지 못했어요.");
+        return;
+      }
+      setToast(result.message ?? "알림을 보냈어요");
+      void load(pin);
+    } catch {
+      setToast("연결을 확인해 주세요.");
+    } finally {
+      setPickupBusy(false);
+    }
+  }
+
+  /** 메모 한 줄 저장 (빈 값이면 지우기) */
+  async function saveMemo(reservation: Reservation) {
+    if (!pin) return;
+    const value = memoDraft[reservation.id] ?? reservation.memo ?? "";
+    setMemoBusy(reservation.id);
+    try {
+      const res = await fetch("/api/admin/orders", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "x-admin-pin": pin },
+        body: JSON.stringify({ reservationId: reservation.id, memo: value }),
+      });
+      const result = (await res.json()) as { ok?: boolean; error?: string; reservations?: Reservation[] };
+      if (!res.ok || !result.ok) {
+        setToast(result.error ?? "메모를 저장하지 못했어요.");
+        return;
+      }
+      const updated = result.reservations?.[0];
+      if (updated) {
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                reservations: prev.reservations.map((entry) => (entry.id === updated.id ? updated : entry)),
+              }
+            : prev,
+        );
+      }
+      setMemoDraft((prev) => {
+        const next = { ...prev };
+        delete next[reservation.id];
+        return next;
+      });
+      setToast(value.trim() ? "메모를 저장했어요" : "메모를 지웠어요");
+    } catch {
+      setToast("연결을 확인해 주세요.");
+    } finally {
+      setMemoBusy(null);
+    }
+  }
+
+  function setSelection(ids: string[], on: boolean) {
+    setSelectedReservations((prev) => {
+      const next = { ...prev };
+      for (const id of ids) {
+        if (on) next[id] = true;
+        else delete next[id];
+      }
+      return next;
+    });
+  }
+
+  function downloadOrdersCsv() {
+    if (!orderRows.length) {
+      setToast("내려받을 주문이 없어요.");
+      return;
+    }
+    const head = [
+      "ID",
+      "전화끝",
+      "닉네임",
+      "입고일",
+      "상품",
+      "수량",
+      "금액",
+      "상태",
+      "선결제",
+      "메모",
+      "주문일시",
+      "픽업일시",
+    ];
+    const esc = (value: string) => (/[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value);
+    const lines = [head.join(",")];
+    for (const { reservation, item, amount } of orderRows) {
+      lines.push(
+        [
+          reservation.externalId ?? reservation.id,
+          reservation.phone4,
+          reservation.nickname ?? "",
+          item?.arrivalDate ?? "",
+          item?.name ?? "",
+          String(reservation.qty),
+          String(amount),
+          ADMIN_STATUS_SHORT[reservation.status],
+          paymentOf(reservation),
+          reservation.memo ?? "",
+          compactDateTime(reservation.orderedAt ?? reservation.createdAt),
+          compactDateTime(reservation.pickedUpAt ?? reservation.pickupAt),
+        ]
+          .map((value) => esc(String(value)))
+          .join(","),
+      );
+    }
+    const blob = new Blob([`\uFEFF${lines.join("\r\n")}`], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `주문목록-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    setToast("주문목록 CSV를 내려받았어요");
   }
 
   async function deleteReservation(reservationId: string) {
@@ -611,35 +829,42 @@ export default function AdminApp() {
     return customers.filter((customer) => customer.phone.replace(/\D/g, "").includes(query));
   }, [customers, contactSearch]);
 
-  /** 주문 찾기 — 뒷번호·닉네임·상품명으로 검색 */
+  /** 주문목록 — 상태 체크 · 선결제 · 전화끝/닉네임/제품명 검색 (소도몰 관리자 사이트와 같은 방식) */
   const orderRows = useMemo(() => {
-    const query = orderQuery.trim().toLowerCase();
-    const digits = query.replace(/\D/g, "");
+    const phoneQuery = qPhone.replace(/\D/g, "");
+    const nickQuery = qNick.trim().toLowerCase();
+    const productQuery = qProduct.trim().toLowerCase();
+
     const rows = (data?.reservations ?? []).map((reservation) => {
       const item = itemById.get(reservation.itemId);
       return { reservation, item, amount: amountOf(reservation, item) };
     });
-    const byStatus = rows.filter(({ reservation }) => {
-      if (orderStatusFilter === "all") return true;
-      if (orderStatusFilter === "active") return reservation.status === "waiting" || reservation.status === "confirmed";
-      if (orderStatusFilter === "ready") return reservation.status === "ready";
-      if (orderStatusFilter === "picked") return reservation.status === "picked";
-      return reservation.status === "cancelled" || reservation.status === "noshow";
+
+    const filtered = rows.filter(({ reservation, item }) => {
+      if (!statusMatchesFilter(reservation.status, statusFilters)) return false;
+      if (prepayFilter !== "all") {
+        const paid = paymentOf(reservation) === "결제완료";
+        if (prepayFilter === "only" && !paid) return false;
+        if (prepayFilter === "exclude" && paid) return false;
+      }
+      if (phoneQuery && !reservation.phone4.includes(phoneQuery)) return false;
+      if (nickQuery && !(reservation.nickname ?? "").toLowerCase().includes(nickQuery)) return false;
+      if (productQuery && !(item?.name ?? "").toLowerCase().includes(productQuery)) return false;
+      return true;
     });
-    const searched = !query
-      ? byStatus
-      : byStatus.filter(({ reservation, item }) => {
-          if (digits.length >= 2 && reservation.phone4.includes(digits)) return true;
-          const nickname = (reservation.nickname ?? "").toLowerCase();
-          const name = (item?.name ?? "").toLowerCase();
-          return nickname.includes(query) || name.includes(query);
-        });
-    return searched.sort((a, b) => {
+
+    return filtered.sort((a, b) => {
       const dateA = arrivalSortKey(a.item?.arrivalDate ?? "");
       const dateB = arrivalSortKey(b.item?.arrivalDate ?? "");
-      return dateA.localeCompare(dateB) || (a.item?.name ?? "").localeCompare(b.item?.name ?? "", "ko");
+      return (
+        dateA.localeCompare(dateB) ||
+        (a.item?.name ?? "").localeCompare(b.item?.name ?? "", "ko") ||
+        a.reservation.phone4.localeCompare(b.reservation.phone4)
+      );
     });
-  }, [data, itemById, orderQuery, orderStatusFilter]);
+  }, [data, itemById, statusFilters, prepayFilter, qPhone, qNick, qProduct]);
+
+  const visibleOrderRows = useMemo(() => orderRows.slice(0, pageSize), [orderRows, pageSize]);
 
   const selectedOrderRows = useMemo(
     () => orderRows.filter(({ reservation }) => selectedReservations[reservation.id]),
@@ -687,7 +912,10 @@ export default function AdminApp() {
     <div className={`admin-shell${tab === "pickup" && selectionCount > 0 ? " has-bar" : ""}${tab === "orders" && selectedOrderRows.length > 0 ? " has-bar" : ""}`}>
       <header className="admin-top">
         <div className="row">
-          <h1>픽업 알림 · 주문 관리</h1>
+          <div className="admin-title">
+            <h1>지점 관리자 페이지</h1>
+            <span>지점: 충주호암점 · 픽업 알림 + 주문 관리</span>
+          </div>
           <button
             className="who"
             onClick={() => {
@@ -703,7 +931,7 @@ export default function AdminApp() {
             픽업 주문
           </button>
           <button className="admin-tab" data-active={tab === "orders"} onClick={() => setTab("orders")}>
-            주문 찾기
+            주문목록
           </button>
           <button className="admin-tab" data-active={tab === "contacts"} onClick={() => setTab("contacts")}>
             단골 연락처
@@ -1132,39 +1360,133 @@ export default function AdminApp() {
 
       {tab === "orders" ? (
         <>
-          <div className="panel">
-            <div className="search">
-              <span aria-hidden>🔍</span>
-              <input
-                value={orderQuery}
-                onChange={(event) => setOrderQuery(event.target.value)}
-                placeholder="뒷번호 4자리 · 닉네임 · 상품명"
-                aria-label="주문 찾기"
-                inputMode="search"
-              />
-            </div>
-            <div className="order-filters">
-              {(
-                [
-                  ["all", "전체"],
-                  ["active", "입고 전"],
-                  ["ready", "픽업가능"],
-                  ["picked", "픽업완료"],
-                  ["closed", "취소·노쇼"],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  data-active={orderStatusFilter === key}
-                  onClick={() => setOrderStatusFilter(key)}
-                >
-                  {label}
-                </button>
+          <div className="panel order-panel">
+            <h3 className="order-panel-title">주문목록</h3>
+
+            <div className="ofilter">
+              <span className="ofilter-label">상태</span>
+              {STATUS_FILTERS.map(({ key, label }) => (
+                <label className="ofilter-check" key={key}>
+                  <input
+                    type="checkbox"
+                    checked={statusFilters.includes(key)}
+                    onChange={(event) =>
+                      setStatusFilters((prev) =>
+                        event.target.checked ? [...prev, key] : prev.filter((entry) => entry !== key),
+                      )
+                    }
+                  />
+                  <span>{label}</span>
+                </label>
               ))}
             </div>
-            <p className="hint">
-              찾은 주문 {orderRows.length}건
-              {orderStatusFilter !== "all" || orderQuery ? "" : " · 체크해서 합계를 보고 한 번에 픽업 완료할 수 있어요"}
+
+            <div className="ofilter">
+              <label className="ofilter-check">
+                <input
+                  type="checkbox"
+                  checked={prepayFilter === "only"}
+                  onChange={(event) => setPrepayFilter(event.target.checked ? "only" : "all")}
+                />
+                <span>선결제만</span>
+              </label>
+              <label className="ofilter-check">
+                <input
+                  type="checkbox"
+                  checked={prepayFilter === "exclude"}
+                  onChange={(event) => setPrepayFilter(event.target.checked ? "exclude" : "all")}
+                />
+                <span>선결제 제외</span>
+              </label>
+              <input
+                className="ofilter-input"
+                value={qPhone}
+                onChange={(event) => setQPhone(event.target.value.replace(/\D/g, "").slice(0, 4))}
+                placeholder="전화끝자리 검색"
+                inputMode="numeric"
+                aria-label="전화끝자리 검색"
+              />
+              <input
+                className="ofilter-input"
+                value={qNick}
+                onChange={(event) => setQNick(event.target.value)}
+                placeholder="닉네임 검색"
+                aria-label="닉네임 검색"
+              />
+            </div>
+
+            <div className="ofilter">
+              <input
+                className="ofilter-input wide"
+                value={qProduct}
+                onChange={(event) => setQProduct(event.target.value)}
+                placeholder="제품명 검색"
+                aria-label="제품명 검색"
+              />
+              <label className="ofilter-size">
+                표시
+                <select value={pageSize} onChange={(event) => setPageSize(Number(event.target.value))}>
+                  <option value={50}>50건</option>
+                  <option value={100}>100건</option>
+                  <option value={200}>200건</option>
+                </select>
+              </label>
+              <button className="mini solid" onClick={() => pin && void load(pin)} disabled={loading}>
+                {loading ? "불러오는 중…" : "조회"}
+              </button>
+              <button className="mini ghost" onClick={() => downloadOrdersCsv()}>
+                CSV 다운로드
+              </button>
+            </div>
+
+            <div className="orow-actions">
+              <button className="act-btn notify" onClick={() => void notifySelected()} disabled={pickupBusy}>
+                🔔 입고알림
+              </button>
+              <button
+                className="act-btn"
+                onClick={() => void bulkStatus("picked", "픽업완료")}
+                disabled={pickupBusy}
+              >
+                픽업
+              </button>
+              <button
+                className="act-btn"
+                onClick={() => void bulkStatus("confirmed", "예약")}
+                disabled={pickupBusy}
+              >
+                예약
+              </button>
+              <button
+                className="act-btn"
+                onClick={() => void bulkStatus("noshow", "노쇼")}
+                disabled={pickupBusy}
+              >
+                노쇼
+              </button>
+              <button className="act-btn" onClick={() => void bulkPayment("결제완료")} disabled={pickupBusy}>
+                결제완료
+              </button>
+              <button className="act-btn" onClick={() => void bulkPayment("미결제")} disabled={pickupBusy}>
+                미결제
+              </button>
+              <button className="act-btn danger" onClick={() => void deleteSelected()} disabled={pickupBusy}>
+                삭제
+              </button>
+            </div>
+
+            <p className="otable-note">
+              찾은 주문 <b>{orderRows.length}</b>건
+              {selectedOrderRows.length ? (
+                <>
+                  {" · "}선택 <b>{selectedOrderRows.length}</b>건 {formatPrice(selectedOrderAmount) || "0원"}
+                </>
+              ) : null}
+              {orderRows.length > visibleOrderRows.length ? ` · 앞 ${pageSize}건만 보여요` : ""}
+            </p>
+            <p className="otable-tip">
+              제품명·닉네임은 <b>Enter</b> 없이 바로 좁혀집니다. 전화끝은 숫자로 입력하세요. 한 줄 수량{" "}
+              <b>10개 이상</b>이면 <b>확인 필요</b>로 붉게 표시됩니다.
             </p>
           </div>
 
@@ -1174,66 +1496,110 @@ export default function AdminApp() {
               찾은 주문이 없어요.
             </div>
           ) : (
-            <div className="order-list">
-              {orderRows.slice(0, 300).map(({ reservation, item, amount }) => {
-                const checked = Boolean(selectedReservations[reservation.id]);
-                return (
-                  <label className="order-row" key={reservation.id} data-checked={checked} data-status={reservation.status}>
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() =>
-                        setSelectedReservations((prev) => {
-                          const next = { ...prev };
-                          if (next[reservation.id]) delete next[reservation.id];
-                          else next[reservation.id] = true;
-                          return next;
-                        })
-                      }
-                      aria-label={`${item?.name ?? "상품"} ${reservation.phone4} 선택`}
-                    />
-                    <div className="order-body">
-                      <div className="order-top">
-                        <b>{item?.name ?? "지운 품목"}</b>
-                        <span className={`pill ${reservation.status}`}>{STATUS_LABEL[reservation.status]}</span>
-                      </div>
-                      <div className="order-meta">
-                        <span className="nick">{reservation.nickname || "닉네임 없음"}</span>
-                        <span>뒷번호 {reservation.phone4}</span>
-                        <span>{reservation.qty}개</span>
-                        <span>{formatPrice(amount) || "0원"}</span>
-                        <span>{item?.arrivalDate ? `${arrivalLabel(item.arrivalDate)} 입고` : "입고일 미정"}</span>
-                        {reservation.prepaid ? <span className="prepaid">선결제</span> : null}
-                      </div>
-                      <div className="order-sub">
-                        {reservation.orderedAt ? `주문 ${shortDateTime(reservation.orderedAt)}` : ""}
-                        {reservation.status === "picked" ? (
-                          <button
-                            className="tiny"
-                            onClick={(event) => {
-                              event.preventDefault();
-                              void patchReservation(reservation.id, "ready");
-                            }}
-                          >
-                            되돌리기
-                          </button>
-                        ) : (
-                          <button
-                            className="tiny ok"
-                            onClick={(event) => {
-                              event.preventDefault();
-                              void patchReservation(reservation.id, "picked");
-                            }}
-                          >
-                            픽업 완료
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </label>
-                );
-              })}
-              {orderRows.length > 300 ? <p className="hint">앞 300건만 보여요. 검색으로 좁혀 주세요.</p> : null}
+            <div className="otable-wrap">
+              <table className="otable">
+                <thead>
+                  <tr>
+                    <th className="c-check">
+                      <input
+                        type="checkbox"
+                        aria-label="보이는 주문 전체 선택"
+                        checked={
+                          visibleOrderRows.length > 0 &&
+                          visibleOrderRows.every(({ reservation }) => selectedReservations[reservation.id])
+                        }
+                        onChange={(event) =>
+                          setSelection(
+                            visibleOrderRows.map(({ reservation }) => reservation.id),
+                            event.target.checked,
+                          )
+                        }
+                      />
+                    </th>
+                    <th>전화끝</th>
+                    <th>닉네임</th>
+                    <th>입고일</th>
+                    <th className="c-name">상품</th>
+                    <th>수량</th>
+                    <th>금액</th>
+                    <th>상태</th>
+                    <th>선결제</th>
+                    <th className="c-memo">메모</th>
+                    <th>주문일시</th>
+                    <th>픽업일시</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleOrderRows.map(({ reservation, item, amount }) => {
+                    const checked = Boolean(selectedReservations[reservation.id]);
+                    const memoValue = memoDraft[reservation.id] ?? reservation.memo ?? "";
+                    const over = isHighQty(reservation.qty);
+                    return (
+                      <tr
+                        key={reservation.id}
+                        data-checked={checked}
+                        data-status={reservation.status}
+                        data-over={over}
+                      >
+                        <td className="c-check">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => setSelection([reservation.id], !checked)}
+                            aria-label={`${item?.name ?? "상품"} ${reservation.phone4} 선택`}
+                          />
+                        </td>
+                        <td className="c-phone">{reservation.phone4}</td>
+                        <td className="c-nick">{reservation.nickname || "-"}</td>
+                        <td className="c-arrival">{item?.arrivalDate || "-"}</td>
+                        <td className="c-name">{item?.name ?? "지운 품목"}</td>
+                        <td className="c-qty">
+                          <span className="qty-pill" data-over={over}>
+                            {reservation.qty}
+                          </span>
+                          {over ? <small className="qty-over">확인 필요</small> : null}
+                        </td>
+                        <td className="c-amt">{amountText(amount)}</td>
+                        <td className="c-status" data-status={reservation.status}>
+                          {ADMIN_STATUS_SHORT[reservation.status]}
+                        </td>
+                        <td className="c-pay" data-paid={paymentOf(reservation) === "결제완료"}>
+                          {paymentOf(reservation)}
+                        </td>
+                        <td className="c-memo">
+                          <div className="memo-cell">
+                            <input
+                              value={memoValue}
+                              onChange={(event) =>
+                                setMemoDraft((prev) => ({ ...prev, [reservation.id]: event.target.value }))
+                              }
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter") void saveMemo(reservation);
+                              }}
+                              placeholder="메모 입력"
+                              aria-label={`${reservation.phone4} 메모`}
+                              className="memo-input"
+                            />
+                            <button
+                              className="memo-save"
+                              onClick={() => void saveMemo(reservation)}
+                              disabled={memoBusy === reservation.id}
+                              aria-label="메모 저장"
+                              title="메모 저장"
+                            >
+                              {memoBusy === reservation.id ? "…" : "✓"}
+                            </button>
+                          </div>
+                        </td>
+                        <td className="c-when">{compactDateTime(reservation.orderedAt ?? reservation.createdAt) || "-"}</td>
+                        <td className="c-when">
+                          {compactDateTime(reservation.pickedUpAt ?? reservation.pickupAt) || "-"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
         </>
@@ -1377,8 +1743,12 @@ export default function AdminApp() {
               <button className="mini ghost" onClick={() => setSelectedReservations({})}>
                 선택 해제
               </button>
-              <button className="batch-go" onClick={() => void pickupSelected()} disabled={pickupBusy}>
-                {pickupBusy ? "바꾸는 중…" : "선택 픽업 완료"}
+              <button
+                className="batch-go"
+                onClick={() => void bulkStatus("picked", "픽업완료")}
+                disabled={pickupBusy}
+              >
+                {pickupBusy ? "바꾸는 중…" : "선택 픽업"}
               </button>
             </div>
           </div>

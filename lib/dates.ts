@@ -68,6 +68,21 @@ export function normalizeArrivalDate(raw: string | null | undefined, today: stri
   return best;
 }
 
+/** 화면용 짧은 입고일 — `12/4(금)` *//**
+ * 카드 머리글 — `12월 4일 금요일` (사장님 관리자 사이트와 같은 모양)
+ * 입고일이 비어 있으면 `입고일 미정`
+ */
+export function dateHeadLabel(value: string): string {
+  const raw = String(value ?? "").trim();
+  if (!raw) return "입고일 미정";
+  const iso = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (!iso) return raw;
+  const stamp = Date.parse(`${raw}T00:00:00+09:00`);
+  if (Number.isNaN(stamp)) return `${Number(iso[2])}월 ${Number(iso[3])}일`;
+  const weekday = WEEKDAY[new Date(stamp + KST_MS).getUTCDay()];
+  return `${Number(iso[2])}월 ${Number(iso[3])}일 ${weekday}요일`;
+}
+
 /** 화면용 짧은 입고일 — `12/4(금)` */
 export function arrivalLabel(value: string): string {
   const raw = String(value ?? "").trim();

@@ -81,6 +81,26 @@ export function shortDateTime(iso: string): string {
   });
 }
 
+/** `2026-12-05 09:30` — 사장님 주문목록 표기 (한국 시간) */
+export function compactDateTime(iso: string | undefined): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString("sv-SE", {
+    timeZone: "Asia/Seoul",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+/** 표 안에서 쓰는 숫자 금액 (원 표기 없이) */
+export function amountText(value: number): string {
+  return Math.max(0, Math.round(value || 0)).toLocaleString("ko-KR");
+}
+
 /** "12/9" 같은 입고 예정일을 화면용으로 다듬기 */
 export function prettyArrival(value: string): string {
   const raw = String(value ?? "").trim();

@@ -3,11 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CUSTOMER_STATUS_HINT,
-  CUSTOMER_STATUS_LABEL,
   STORE,
+  amountText,
   formatPrice,
 } from "@/lib/catalog";
-import { arrivalLabel, arrivalSortKey, isFutureArrival, todayISO } from "@/lib/dates";
+import { CUSTOMER_STATUS_SHORT } from "@/lib/orders";
+import { arrivalSortKey, dateHeadLabel, isFutureArrival, todayISO } from "@/lib/dates";
 import { formatPhoneInput, normalizePhone } from "@/lib/phone";
 import type { PickupStatus } from "@/lib/types";
 
@@ -90,7 +91,6 @@ function sameKeyBytes(a: Uint8Array, b: Uint8Array): boolean {
  *        the credentials used to create the subscriptions."
  * 로 거절해 입고 알림이 한 통도 가지 않습니다.
  * 그래서 키가 다르면 기존 구독을 버리고 지금 키로 새로 구독합니다.
- * (키를 확인할 수 없는 브라우저에서는 안전하게 새로 구독합니다 — 알림 권한은 이미 허용된 상태라 바로 다시 만들어 집니다.)
  */
 async function ensurePushSubscription(
   registration: ServiceWorkerRegistration,
@@ -113,10 +113,7 @@ async function ensurePushSubscription(
         /* 아래에서 남아 있는지 다시 확인합니다 */
       }
       existing = await registration.pushManager.getSubscription();
-      if (existing) {
-        // 브라우저가 기존 구독을 지우지 못했습니다. 이대로 보내면 계속 403이 나므로 실패로 알립니다.
-        throw new Error("old subscription could not be removed");
-      }
+      if (existing) throw new Error("old subscription could not be removed");
     }
   }
   if (existing) return existing;
@@ -124,7 +121,6 @@ async function ensurePushSubscription(
   try {
     return await subscribe();
   } catch (firstError) {
-    // 브라우저가 예전 구독을 붙들고 있으면 subscribe가 실패할 수 있어 한 번 더 비우고 재시도합니다.
     try {
       const leftover = await registration.pushManager.getSubscription();
       if (leftover) await leftover.unsubscribe();
@@ -138,6 +134,8 @@ async function ensurePushSubscription(
 interface DayGroup {
   date: string;
   items: LookupItem[];
+  total: number;
+  ready: number;
 }
 
 export default function CustomerApp() {
@@ -146,18 +144,25 @@ export default function CustomerApp() {
   const [registering, setRegistering] = useState(false);
   const [registerError, setRegisterError] = useState<string | null>(null);
   const [registered, setRegistered] = useState<{ phone4: string; maskedPhone: string; phone: string } | null>(null);
+  const [registerOpen, setRegisterOpen] = useState(false);
   const [pushState, setPushState] = useState<PushState>("idle");
   const [pushBusy, setPushBusy] = useState(false);
 
   const [lookup4, setLookup4] = useState("");
   const [lookupBusy, setLookupBusy] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
-  const [result, setResult] = useState<{ phone4: string; items: LookupItem[]; summary: LookupSummary } | null>(null);
+  const [result, setResult] = useState<{
+    phone4: string;
+    items: LookupItem[];
+    summary: LookupSummary;
+    registered: boolean;
+  } | null>(null);
   const [remembered, setRemembered] = useState(false);
   const [nickFilter, setNickFilter] = useState("");
   const [selected, setSelected] = useState<Record<string, true>>({});
 
   const resultRef = useRef<HTMLDivElement | null>(null);
+  const registerRef = useRef<HTMLDivElement | null>(null);
 
   const runLookup = useCallback(async (phone4: string) => {
     if (!/^\d{4}$/.test(phone4)) {
@@ -175,15 +180,26 @@ export default function CustomerApp() {
       const data = (await res.json()) as {
         items?: LookupItem[];
         summary?: LookupSummary;
+        registered?: boolean;
         error?: string;
       };
       if (!res.ok || !data.items || !data.summary) {
         setLookupError(data.error ?? "조회하지 못했어요. 잠시 후 다시 시도해 주세요.");
         return;
       }
-      setResult({ phone4, items: data.items, summary: data.summary });
+      setResult({
+        phone4,
+        items: data.items,
+        summary: data.summary,
+        registered: Boolean(data.registered),
+      });
       setNickFilter("");
       setSelected({});
+      try {
+        localStorage.setItem(STORAGE_PHONE4, phone4);
+      } catch {
+        /* 무시 */
+      }
       requestAnimationFrame(() => {
         resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
       });
@@ -247,7 +263,7 @@ export default function CustomerApp() {
     }
   }
 
-  async function register() {
+  async function register(thenPush = true) {
     setRegisterError(null);
     const normalized = normalizePhone(phone);
     if (!normalized) {
@@ -285,7 +301,7 @@ export default function CustomerApp() {
       }
       setRemembered(false);
       // 번호 등록이 끝났으니 바로 알림을 시도하고, 내 내역도 보여 줍니다.
-      await enablePush(normalized);
+      if (thenPush) await enablePush(normalized);
       void runLookup(data.phone4);
     } catch {
       setRegisterError("인터넷 연결을 확인하고 다시 시도해 주세요.");
@@ -309,12 +325,19 @@ export default function CustomerApp() {
       map.set(key, list);
     }
     return [...map.entries()]
-      .map(([date, items]) => ({
-        date,
-        items: [...items].sort(
+      .map(([date, items]) => {
+        const sorted = [...items].sort(
           (a, b) => STATUS_RANK[a.status] - STATUS_RANK[b.status] || a.name.localeCompare(b.name, "ko"),
-        ),
-      }))
+        );
+        return {
+          date,
+          items: sorted,
+          total: sorted
+            .filter((item) => item.status !== "cancelled")
+            .reduce((sum, item) => sum + item.amount, 0),
+          ready: sorted.filter((item) => item.status === "ready").length,
+        };
+      })
       .sort((a, b) => arrivalSortKey(a.date).localeCompare(arrivalSortKey(b.date)));
   }, [visibleItems]);
 
@@ -336,14 +359,20 @@ export default function CustomerApp() {
     });
   }
 
-  const statusTone: Record<PickupStatus, string> = {
-    ready: "ready",
-    confirmed: "confirmed",
-    waiting: "waiting",
-    picked: "picked",
-    noshow: "noshow",
-    cancelled: "cancelled",
-  };
+  const nickLabel = nickFilter || (nicknames.length === 1 ? nicknames[0] : "");
+
+  const pushLine =
+    pushState === "on"
+      ? "알림을 켰어요! 입고되면 폰으로 알려 드릴게요."
+      : pushState === "denied"
+        ? "알림이 꺼져 있어요. 폰 설정에서 알림을 허용해 주세요."
+        : pushState === "unsupported"
+          ? "이 브라우저는 알림을 지원하지 않아요. 내역 조회는 그대로 쓰실 수 있어요."
+          : pushState === "error"
+            ? "알림을 켜지 못했어요. 한 번 더 눌러 주세요."
+            : pushState === "idle"
+              ? "물건이 들어오면 폰으로 무료 알림을 보내 드려요."
+              : "알림을 준비하고 있어요…";
 
   return (
     <div className={`shell${selectedCount > 0 ? " has-bar" : ""}`}>
@@ -355,123 +384,24 @@ export default function CustomerApp() {
           </a>
         </div>
         <h1>{STORE.name}</h1>
-        <p>카톡으로 예약하고 · 입고되면 알림 받고 · 매장에서 픽업</p>
-        <div className="hero-chips">
-          <span className="hero-chip">
-            {STORE.hours} · {STORE.closed}
-          </span>
-        </div>
+        <p>
+          {STORE.hours} · {STORE.closed}
+        </p>
       </header>
 
-      <p className="notice">
-        <b>예약은 지금처럼 카톡방 댓글로</b> 하시면 돼요.
-        <br />
-        이 화면에서는 ① 무료 픽업 알림 받기 ② 내 물건 확인 두 가지만 하시면 됩니다.
-      </p>
+      <div className="tab-pair" role="tablist" aria-label="메뉴">
+        <span className="tab-pair-btn" data-active="true" role="tab" aria-selected="true">
+          주문 조회
+        </span>
+        <button className="tab-pair-btn" onClick={() => setRegisterOpen(true)} role="tab" aria-selected="false">
+          알림 받기
+        </button>
+      </div>
 
-      <section className="card" id="register">
-        <div className="card-head">
-          <span className="step">1</span>
-          <div>
-            <h2>번호 등록하고 무료 픽업 알림 받기</h2>
-            <p className="lead">처음 한 번만 적어 주세요. 물건이 들어오면 폰으로 무료 알림을 보내 드려요.</p>
-          </div>
-        </div>
-
-        {registered ? (
-          <div className="done-box">
-            <div className="done-badge">✅</div>
-            <b>{registered.maskedPhone} 등록 완료</b>
-            <p className="hint">
-              {pushState === "on"
-                ? "알림을 켰어요! 입고되면 폰으로 알려 드릴게요."
-                : pushState === "denied"
-                  ? "알림이 꺼져 있어요. 폰 설정에서 알림을 허용하거나 아래 버튼을 다시 눌러 주세요."
-                  : pushState === "unsupported"
-                    ? "이 브라우저는 알림을 지원하지 않아요. 번호 등록은 됐으니 뒷 4자리로 내역은 확인하실 수 있어요."
-                    : pushState === "error"
-                      ? "알림을 켜지 못했어요. 아래 버튼을 한 번 더 눌러 주세요."
-                      : "알림을 준비하고 있어요…"}
-            </p>
-            <button className="ghost small" onClick={() => enablePush(registered.phone)} disabled={pushBusy}>
-              {pushBusy ? "켜는 중…" : pushState === "on" ? "알림 다시 확인" : "무료 알림 켜기"}
-            </button>
-            <button
-              className="link-btn"
-              onClick={() => {
-                setRegistered(null);
-                setPushState("idle");
-                setPhone("");
-                setConsent(false);
-              }}
-            >
-              다른 번호로 등록
-            </button>
-          </div>
-        ) : (
-          <>
-            <div className="field">
-              <label htmlFor="phone">휴대폰 번호</label>
-              <input
-                id="phone"
-                value={phone}
-                onChange={(event) => setPhone(formatPhoneInput(event.target.value))}
-                placeholder="010-0000-0000"
-                inputMode="numeric"
-                autoComplete="tel"
-              />
-            </div>
-
-            <p className="hint" style={{ marginTop: -4 }}>
-              이미 등록하셨어도 같은 번호를 다시 넣어도 돼요. (중복으로 쌓이지 않고 알림만 다시 켜집니다)
-            </p>
-
-            <label className="check" htmlFor="consent">
-              <input
-                id="consent"
-                type="checkbox"
-                checked={consent}
-                onChange={(event) => setConsent(event.target.checked)}
-              />
-              <span>
-                <b>[필수]</b> 개인정보 수집 및 입고·픽업 알림 수신에 동의합니다.
-              </span>
-            </label>
-
-            <details className="policy">
-              <summary>수집하는 정보와 쓰임새 보기</summary>
-              <ul>
-                <li>수집 항목: 휴대폰 번호</li>
-                <li>이용 목적: 입고·픽업 알림 발송, 픽업 확인</li>
-                <li>보유 기간: 등록 해지 또는 삭제 요청 시까지</li>
-                <li>동의를 거부하셔도 픽업은 가능하지만, 무료 알림은 받으실 수 없어요.</li>
-                <li>전체 번호는 매장에서만 보고, 조회 화면에는 뒷 4자리만 표시됩니다.</li>
-              </ul>
-            </details>
-
-            {registerError ? <p className="error">{registerError}</p> : null}
-
-            <button className="primary" onClick={register} disabled={registering}>
-              {registering ? "등록하는 중…" : "등록하고 무료 알림 받기"}
-            </button>
-
-            <p className="hint">
-              📱 아이폰은 <b>공유 → &lsquo;홈 화면에 추가&rsquo;</b> 후 그 아이콘으로 열면 알림이 와요.
-            </p>
-          </>
-        )}
-      </section>
-
-      <section className="card" id="lookup" ref={resultRef}>
-        <div className="card-head">
-          <span className="step">2</span>
-          <div>
-            <h2>내 픽업 확인</h2>
-            <p className="lead">연락처 뒤 4자리만 넣으면 지금 찾아갈 물건이 보여요.</p>
-          </div>
-        </div>
-
-        <div className="lookup-row">
+      <section className="lookup-card" id="lookup" ref={resultRef}>
+        <h2 className="lookup-title">주문 조회</h2>
+        <div className="lookup-bar">
+          <span className="store-badge">충주호암점</span>
           <input
             value={lookup4}
             onChange={(event) => setLookup4(event.target.value.replace(/\D/g, "").slice(0, 4))}
@@ -488,136 +418,239 @@ export default function CustomerApp() {
             {lookupBusy ? "조회 중…" : "조회"}
           </button>
         </div>
+        <p className="lookup-hint">연락처 뒤 4자리만 넣으면 지금 찾아갈 물건이 보여요.</p>
 
         {remembered && result ? (
-          <p className="hint">지난번 등록하신 번호로 바로 조회했어요. 다른 번호는 위에 넣어 주세요.</p>
+          <p className="lookup-hint muted">지난번 등록하신 번호로 바로 조회했어요.</p>
         ) : null}
-
         {lookupError ? <p className="error">{lookupError}</p> : null}
+      </section>
 
-        {result ? (
-          <div className="results">
-            <div className={`summary ${result.summary.ready > 0 ? "hot" : ""}`}>
-              {result.summary.ready > 0 ? (
-                <>
-                  <b>지금 픽업 가능 {result.summary.ready}건</b>
-                  <span>{formatPrice(result.summary.readyAmount) || "선결제"}</span>
-                </>
-              ) : result.summary.total === 0 ? (
-                <span>아직 예약된 물건이 없어요.</span>
-              ) : (
-                <>
-                  <b>입고 기다리는 중 {result.summary.upcoming}건</b>
-                  <span>들어오면 알림을 보내 드려요</span>
-                </>
-              )}
+      {/* 무료 알림 상태 */}
+      <section className="push-strip" data-state={pushState}>
+        <span className="push-icon" aria-hidden>
+          🔔
+        </span>
+        <div className="push-copy">
+          <b>{registered ? `${registered.maskedPhone} 등록됨` : result?.registered ? "번호 등록됨" : "무료 픽업 알림"}</b>
+          <span>{pushLine}</span>
+        </div>
+        {registered || result?.registered ? (
+          <button
+            className="push-action"
+            onClick={() => {
+              if (registered) void enablePush(registered.phone);
+              else setRegisterOpen(true);
+            }}
+            disabled={pushBusy}
+          >
+            {pushBusy ? "켜는 중…" : pushState === "on" ? "다시 확인" : "알림 켜기"}
+          </button>
+        ) : (
+          <button className="push-action" onClick={() => setRegisterOpen(true)}>
+            번호 등록
+          </button>
+        )}
+      </section>
+
+      {registerOpen || registered || (!result && !remembered) ? (
+        <section className="card register-card" id="register" ref={registerRef}>
+          <div className="card-head">
+            <div>
+              <h2>번호 등록하고 무료 픽업 알림 받기</h2>
+              <p className="lead">처음 한 번만 적어 주세요. 물건이 들어오면 폰으로 무료 알림을 보내 드려요.</p>
             </div>
+            {registered || result ? (
+              <button className="link-btn" onClick={() => setRegisterOpen(false)}>
+                접기
+              </button>
+            ) : null}
+          </div>
 
-            {result.items.length === 0 ? (
-              <div className="empty">
-                <span className="big">🧺</span>
-                이 뒷번호로 예약된 물건이 없어요.
-                <br />
-                카톡방 댓글로 예약하셨다면 잠시 뒤 다시 확인해 주세요.
+          {registered ? (
+            <div className="done-box">
+              <div className="done-badge">✅</div>
+              <b>{registered.maskedPhone} 등록 완료</b>
+              <p className="hint">{pushLine}</p>
+              <button className="ghost small" onClick={() => void enablePush(registered.phone)} disabled={pushBusy}>
+                {pushBusy ? "켜는 중…" : pushState === "on" ? "알림 다시 확인" : "무료 알림 켜기"}
+              </button>
+              <button
+                className="link-btn"
+                onClick={() => {
+                  setRegistered(null);
+                  setPushState("idle");
+                  setPhone("");
+                  setConsent(false);
+                }}
+              >
+                다른 번호로 등록
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="field">
+                <label htmlFor="phone">휴대폰 번호</label>
+                <input
+                  id="phone"
+                  value={phone}
+                  onChange={(event) => setPhone(formatPhoneInput(event.target.value))}
+                  placeholder="010-0000-0000"
+                  inputMode="numeric"
+                  autoComplete="tel"
+                />
               </div>
-            ) : (
-              <>
-                {nicknames.length > 1 ? (
-                  <div className="nick-chips" role="group" aria-label="닉네임 선택">
-                    <span className="nick-chips-label">같은 뒷번호 {nicknames.length}명</span>
+
+              <p className="hint" style={{ marginTop: -4 }}>
+                이미 등록하셨어도 같은 번호를 다시 넣어도 돼요. (중복으로 쌓이지 않고 알림만 다시 켜집니다)
+              </p>
+
+              <label className="check" htmlFor="consent">
+                <input
+                  id="consent"
+                  type="checkbox"
+                  checked={consent}
+                  onChange={(event) => setConsent(event.target.checked)}
+                />
+                <span>
+                  <b>[필수]</b> 개인정보 수집 및 입고·픽업 알림 수신에 동의합니다.
+                </span>
+              </label>
+
+              <details className="policy">
+                <summary>수집하는 정보와 쓰임새 보기</summary>
+                <ul>
+                  <li>수집 항목: 휴대폰 번호</li>
+                  <li>이용 목적: 입고·픽업 알림 발송, 픽업 확인</li>
+                  <li>보유 기간: 등록 해지 또는 삭제 요청 시까지</li>
+                  <li>동의를 거부하셔도 픽업은 가능하지만, 무료 알림은 받으실 수 없어요.</li>
+                  <li>전체 번호는 매장에서만 보고, 조회 화면에는 뒷 4자리만 표시됩니다.</li>
+                </ul>
+              </details>
+
+              {registerError ? <p className="error">{registerError}</p> : null}
+
+              <button className="primary" onClick={() => void register()} disabled={registering}>
+                {registering ? "등록하는 중…" : "등록하고 무료 알림 받기"}
+              </button>
+
+              <p className="hint">
+                📱 아이폰은 <b>공유 → &lsquo;홈 화면에 추가&rsquo;</b> 후 그 아이콘으로 열면 알림이 와요.
+              </p>
+            </>
+          )}
+        </section>
+      ) : null}
+
+      {result ? (
+        <div className="results">
+          {result.summary.ready > 0 ? (
+            <div className="ready-strip">
+              <b>지금 픽업 가능 {result.summary.ready}건</b>
+              <span>{formatPrice(result.summary.readyAmount) || "선결제"}</span>
+            </div>
+          ) : null}
+
+          {result.items.length === 0 ? (
+            <div className="empty">
+              <span className="big">🧺</span>
+              이 뒷번호로 예약된 물건이 없어요.
+              <br />
+              카톡방 댓글로 예약하셨다면 잠시 뒤 다시 확인해 주세요.
+            </div>
+          ) : (
+            <>
+              <div className="nick-bar">{nickLabel || "????"} 님</div>
+
+              {nicknames.length > 1 ? (
+                <div className="nick-chips" role="group" aria-label="닉네임 선택">
+                  <span className="nick-chips-label">같은 뒷번호 {nicknames.length}명</span>
+                  <button className="nick-chip" data-active={nickFilter === ""} onClick={() => setNickFilter("")}>
+                    전체 {result.items.length}
+                  </button>
+                  {nicknames.map((nickname) => (
                     <button
+                      key={nickname}
                       className="nick-chip"
-                      data-active={nickFilter === ""}
-                      onClick={() => setNickFilter("")}
+                      data-active={nickFilter === nickname}
+                      onClick={() => setNickFilter(nickname)}
                     >
-                      전체 {result.items.length}
+                      {nickname} <small>{result.items.filter((item) => item.nickname === nickname).length}</small>
                     </button>
-                    {nicknames.map((nickname) => (
-                      <button
-                        key={nickname}
-                        className="nick-chip"
-                        data-active={nickFilter === nickname}
-                        onClick={() => setNickFilter(nickname)}
-                      >
-                        {nickname}{" "}
-                        <small>{result.items.filter((item) => item.nickname === nickname).length}</small>
-                      </button>
-                    ))}
+                  ))}
+                </div>
+              ) : null}
+
+              {groups.map((group) => (
+                <section className="ord-card" key={group.date || "none"}>
+                  <div className="ord-head">
+                    <span className="ord-date">{dateHeadLabel(group.date)}</span>
+                    <span className="ord-sum">금액 합계: {amountText(group.total)}원</span>
+                    {group.date && isFutureArrival(group.date, today) ? (
+                      <span className="ord-tag">예정</span>
+                    ) : null}
+                    {group.ready ? <span className="ord-ready">픽업가능 {group.ready}</span> : null}
                   </div>
-                ) : null}
 
-                <p className="select-hint">가져갈 물건을 체크하면 아래에 합계가 나와요.</p>
+                  <div className="ord-table-wrap">
+                    <table className="ord-table">
+                      <thead>
+                        <tr>
+                          <th className="c-name">상품</th>
+                          <th className="c-qty">수량</th>
+                          <th className="c-amt">금액</th>
+                          <th className="c-status">상태</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {group.items.map((item) => {
+                          const selectable =
+                            item.status !== "picked" &&
+                            item.status !== "cancelled" &&
+                            item.status !== "noshow";
+                          const checked = Boolean(selected[item.id]);
+                          return (
+                            <tr key={item.id} data-status={item.status} data-checked={checked}>
+                              <td className="c-name">
+                                <label className="ord-pick">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={!selectable}
+                                    onChange={() => toggleSelected(item.id)}
+                                    aria-label={`${item.name} 선택`}
+                                  />
+                                  <span>
+                                    {item.name}
+                                    {item.prepaid ? <em className="ord-prepaid">선결제</em> : null}
+                                    {item.status === "ready" || item.status === "confirmed" ? (
+                                      <small className="ord-note">{CUSTOMER_STATUS_HINT[item.status]}</small>
+                                    ) : null}
+                                  </span>
+                                </label>
+                              </td>
+                              <td className="c-qty">{item.qty}</td>
+                              <td className="c-amt">{amountText(item.amount)}</td>
+                              <td className="c-status">{CUSTOMER_STATUS_SHORT[item.status]}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              ))}
 
-                {groups.map((group) => {
-                  const readyCount = group.items.filter((item) => item.status === "ready").length;
-                  return (
-                    <section className="day-group" key={group.date || "none"}>
-                      <div className="day-head">
-                        <b>
-                          {group.date ? `${arrivalLabel(group.date)} 입고` : "입고일 미정"}
-                          {group.date && isFutureArrival(group.date, today) ? (
-                            <span className="day-sub">예정</span>
-                          ) : null}
-                        </b>
-                        {readyCount ? <span className="day-ready">지금 픽업 가능 {readyCount}건</span> : null}
-                      </div>
-
-                      {group.items.map((item) => {
-                        const selectable =
-                          item.status !== "picked" &&
-                          item.status !== "cancelled" &&
-                          item.status !== "noshow";
-                        const checked = Boolean(selected[item.id]);
-                        return (
-                          <label
-                            className="pick pick-check"
-                            data-status={statusTone[item.status]}
-                            data-checked={checked}
-                            data-disabled={!selectable}
-                            key={item.id}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              disabled={!selectable}
-                              onChange={() => toggleSelected(item.id)}
-                              aria-label={`${item.name} 선택`}
-                            />
-                            <div className="pick-body">
-                              <div className="pick-top">
-                                <span className="pick-name">{item.name}</span>
-                                <span className={`badge ${statusTone[item.status]}`}>
-                                  {CUSTOMER_STATUS_LABEL[item.status]}
-                                </span>
-                              </div>
-                              <div className="pick-meta">
-                                <span>
-                                  {item.qty}개
-                                  {item.amount > 0 ? ` · ${formatPrice(item.amount)}` : ""}
-                                  {item.prepaid ? " · 선결제" : ""}
-                                </span>
-                                {item.nickname ? <span>{item.nickname}</span> : null}
-                                <span>뒷번호 {result.phone4}</span>
-                              </div>
-                              {item.status === "ready" || item.status === "confirmed" ? (
-                                <p className="pick-hint">{CUSTOMER_STATUS_HINT[item.status]}</p>
-                              ) : null}
-                            </div>
-                          </label>
-                        );
-                      })}
-                    </section>
-                  );
-                })}
-
+              <div className="result-foot">
+                <span className="select-hint">가져갈 물건을 체크하면 아래에 합계가 나와요.</span>
                 <button className="ghost small" onClick={() => void runLookup(result.phone4)} disabled={lookupBusy}>
                   {lookupBusy ? "확인 중…" : "새로고침"}
                 </button>
-              </>
-            )}
-          </div>
-        ) : null}
-      </section>
+              </div>
+            </>
+          )}
+        </div>
+      ) : null}
 
       <footer className="footer">
         {STORE.name} · {STORE.address}

@@ -1,4 +1,4 @@
-import type { PickupStatus, Reservation, StoreState } from "./types";
+import type { PaymentStatus, PickupStatus, Reservation, StoreState } from "./types";
 import type { CsvOrderRow } from "./csvImport";
 
 /**
@@ -35,6 +35,14 @@ export function itemKey(name: string, arrivalDate: string): string {
 }
 
 const ACTIVE_NOTIFY: PickupStatus[] = ["waiting", "confirmed", "ready"];
+
+/** CSV의 결제 칸(선결제·결제완료/미결제/환불)을 관리자 주문목록의 결제 상태로 */
+export function paymentStatusFromCsv(row: CsvOrderRow): PaymentStatus | undefined {
+  if (row.payment === "paid") return "결제완료";
+  if (row.payment === "unpaid" || row.payment === "refunded") return "미결제";
+  if (row.prepaid) return "결제완료";
+  return undefined;
+}
 
 export function mergeCsvStatus(current: PickupStatus, incoming: PickupStatus): PickupStatus {
   if (incoming === "cancelled") return "cancelled";
@@ -154,8 +162,19 @@ export function applyCsvImport(state: StoreState, rows: CsvOrderRow[], opts: Imp
         existing.amount = row.amount;
         changed = true;
       }
-      if (row.payment && existing.prepaid !== row.prepaid) {
-        existing.prepaid = row.prepaid;
+      if (row.payment || row.prepaid) {
+        if (existing.prepaid !== row.prepaid) {
+          existing.prepaid = row.prepaid;
+          changed = true;
+        }
+        const paymentStatus = paymentStatusFromCsv(row);
+        if (paymentStatus && existing.paymentStatus !== paymentStatus) {
+          existing.paymentStatus = paymentStatus;
+          changed = true;
+        }
+      }
+      if (nextStatus === "picked" && row.pickupAt && existing.pickedUpAt !== row.pickupAt) {
+        existing.pickedUpAt = row.pickupAt;
         changed = true;
       }
       if (row.orderedAt && existing.orderedAt !== row.orderedAt) {
@@ -196,8 +215,13 @@ export function applyCsvImport(state: StoreState, rows: CsvOrderRow[], opts: Imp
     if (row.nickname) reservation.nickname = row.nickname;
     if (row.amount !== null) reservation.amount = row.amount;
     if (row.payment) reservation.prepaid = row.prepaid;
+    const paymentStatus = paymentStatusFromCsv(row);
+    if (paymentStatus) reservation.paymentStatus = paymentStatus;
     if (row.orderedAt) reservation.orderedAt = row.orderedAt;
-    if (row.pickupAt) reservation.pickupAt = row.pickupAt;
+    if (row.pickupAt) {
+      reservation.pickupAt = row.pickupAt;
+      if (incomingStatus === "picked") reservation.pickedUpAt = row.pickupAt;
+    }
     if (row.externalId) reservation.externalId = row.externalId;
     if (row.memo) reservation.memo = row.memo;
     state.reservations.push(reservation);

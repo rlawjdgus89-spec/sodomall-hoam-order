@@ -23,6 +23,9 @@ export type PickupStatus =
 // noshow     = 노쇼      (입고됐는데 픽업하지 않음 — 알림 대상 아님)
 // cancelled  = 취소      (예약 취소 — 알림·합계에서 제외)
 
+/** 관리자 주문목록의 결제 상태 — 소도몰 지점 관리자(sodomall1.iwinv.net)와 같은 두 가지 */
+export type PaymentStatus = "미결제" | "결제완료";
+
 /**
  * 알림 전송 실패 한 건의 원인.
  * 개인정보 보호를 위해 구독 endpoint 전체 URL·토큰은 담지 않고
@@ -84,10 +87,14 @@ export interface Reservation {
   amount?: number;
   /** 선결제(미리 결제) 여부 */
   prepaid?: boolean;
+  /** 결제 상태 — 매장에서 [결제완료]/[미결제]로 바꿀 수 있습니다. (예전 기록은 prepaid로 채워 읽습니다) */
+  paymentStatus?: PaymentStatus;
   /** 주문일시 (ISO) */
   orderedAt?: string;
-  /** 픽업일시 (ISO) */
+  /** 픽업일시 (ISO) — 관리자 사이트 CSV에서 받은 값 */
   pickupAt?: string;
+  /** 매장에서 [픽업]을 누른 시각 (ISO) */
+  pickedUpAt?: string;
   /** 주문목록 CSV의 예약 ID — 같은 파일을 다시 올려도 중복되지 않게 하는 열쇠 */
   externalId?: string;
   /** 사장님 메모 */
