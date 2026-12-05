@@ -88,8 +88,8 @@ Vercel 프로젝트 → **Settings → Environment Variables**:
 | `NEXT_PUBLIC_VAPID_PUBLIC_KEY` | VAPID 공개키 | 아래 4번 |
 | `VAPID_PRIVATE_KEY` | VAPID 비밀키 | 아래 4번 |
 | `VAPID_SUBJECT` | `mailto:내메일@주소` | 알림 발신자 연락처 |
-| `UPSTASH_REDIS_REST_URL` | (선택) | 아래 5번 |
-| `UPSTASH_REDIS_REST_TOKEN` | (선택) | 아래 5번 |
+| `UPSTASH_REDIS_REST_URL` 또는 `KV_REST_API_URL` | (선택) | 아래 5번 |
+| `UPSTASH_REDIS_REST_TOKEN` 또는 `KV_REST_API_TOKEN` | (선택) | 아래 5번 |
 
 ## 4. 알림 키(VAPID) 만들기
 

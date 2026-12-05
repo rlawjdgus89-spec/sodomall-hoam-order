@@ -5,7 +5,9 @@ import type { StoreState } from "./types";
 
 /**
  * 저장소
- * 1) UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN 이 있으면 Upstash Redis (여러 기기에서 같은 데이터)
+ * 1) Upstash Redis 환경변수가 있으면 Upstash Redis (여러 기기에서 같은 데이터)
+ *    - UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN (Upstash 직접 연결)
+ *    - KV_REST_API_URL / KV_REST_API_TOKEN (Vercel Marketplace 연동 시 자동 주입되는 이름)
  * 2) 없으면 메모리 + /tmp 파일 (체험 모드: 서버가 새로 뜨면 사라질 수 있음)
  *
  * v2 = 카톡 예약 · 픽업 알림판. 이전(v1) 주문형 데이터는 지우지 않고
@@ -15,8 +17,12 @@ const KEY = "sodomall-hoam:state:v2";
 const LEGACY_KEY = "sodomall-hoam:state:v1";
 const TMP_FILE = path.join(os.tmpdir(), "sodomall-hoam-state-v2.json");
 
-const redisUrl = process.env.UPSTASH_REDIS_REST_URL?.replace(/\/$/, "");
-const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+const redisUrl = (
+  process.env.UPSTASH_REDIS_REST_URL ||
+  process.env.KV_REST_API_URL ||
+  ""
+).replace(/\/$/, "");
+const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
 
 export const storageMode: "upstash" | "temporary" = redisUrl && redisToken ? "upstash" : "temporary";
 
