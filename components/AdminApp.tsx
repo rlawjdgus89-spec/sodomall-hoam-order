@@ -556,7 +556,10 @@ export default function AdminApp() {
               const picked = lines.filter((line) => line.status === "picked");
               const status = itemStatus(item, lines);
               const totalQty = active.reduce((sum, line) => sum + line.qty, 0);
-              const waitingCount = active.filter((line) => line.status === "waiting").length;
+              const activePeople = new Set(active.map((line) => line.phone4)).size;
+              const waitingCount = new Set(
+                active.filter((line) => line.status === "waiting").map((line) => line.phone4),
+              ).size;
               const subscribed = active.filter((line) => (data?.pushByPhone4[line.phone4] ?? 0) > 0).length;
               const isOpen = openItemId === item.id;
               const sortedLines = [...lines].sort((a, b) => {
@@ -581,7 +584,7 @@ export default function AdminApp() {
                     {item.arrivalDate ? <span>입고 {prettyArrival(item.arrivalDate)}</span> : <span>입고일 미정</span>}
                     {item.price ? <span>{formatPrice(item.price)}</span> : null}
                     <span>
-                      예약 {active.length}명 · {totalQty}개
+                      예약 {activePeople}명 · {totalQty}개
                       {waitingCount ? ` (대기 ${waitingCount}명)` : ""}
                     </span>
                     {picked.length ? <span>픽업완료 {picked.length}</span> : null}

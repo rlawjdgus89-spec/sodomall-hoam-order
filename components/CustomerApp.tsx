@@ -283,6 +283,10 @@ export default function CustomerApp() {
               />
             </div>
 
+            <p className="hint" style={{ marginTop: -4 }}>
+              이미 등록하셨어도 같은 번호를 다시 넣어도 돼요. (중복으로 쌓이지 않고 알림만 다시 켜집니다)
+            </p>
+
             <label className="check" htmlFor="consent">
               <input
                 id="consent"
