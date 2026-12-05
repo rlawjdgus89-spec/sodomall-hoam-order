@@ -245,6 +245,18 @@ a {
   cursor: pointer;
 }
 
+.check.small {
+  margin-top: 12px;
+  padding: 9px 12px;
+  font-size: 12px;
+  background: #fff;
+}
+
+.check.small input {
+  width: 18px;
+  height: 18px;
+}
+
 .check input {
   width: 20px;
   height: 20px;

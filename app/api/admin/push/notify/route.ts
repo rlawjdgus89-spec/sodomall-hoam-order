@@ -18,7 +18,7 @@ function noStore(data: unknown, status = 200): Response {
 export async function POST(request: Request) {
   if (!isAdmin(request)) return unauthorized();
 
-  let body: { itemId?: string; message?: string };
+  let body: { itemId?: string; message?: string; includeWaiting?: boolean };
   try {
     body = (await request.json()) as typeof body;
   } catch {
@@ -27,6 +27,8 @@ export async function POST(request: Request) {
 
   const itemId = String(body.itemId ?? "");
   if (!itemId) return noStore({ error: "알림을 보낼 품목을 골라 주세요." }, 400);
+  // 기본은 예약대기(대기자)까지 포함해 그 품목 예약자 전원에게 보냅니다.
+  const includeWaiting = body.includeWaiting !== false;
 
   const state = await getState();
   const item = state.items.find((entry) => entry.id === itemId);
@@ -36,7 +38,11 @@ export async function POST(request: Request) {
   item.readyAt = now;
   item.updatedAt = now;
 
-  const targets = state.reservations.filter((entry) => entry.itemId === itemId && entry.status !== "picked");
+  const allTargets = state.reservations.filter((entry) => entry.itemId === itemId && entry.status !== "picked");
+  const targets = includeWaiting
+    ? allTargets
+    : allTargets.filter((entry) => entry.status !== "waiting");
+  const waitingSkipped = allTargets.length - targets.length;
   for (const reservation of targets) {
     reservation.status = "ready";
     reservation.updatedAt = now;
@@ -110,11 +116,12 @@ export async function POST(request: Request) {
 
   await saveState(state);
 
-  const counts = { sent, noSub, unregistered, expired, failed, total: phone4Set.length };
+  const counts = { sent, noSub, unregistered, expired, failed, total: phone4Set.length, waitingSkipped };
   return noStore({
     ok: true,
     item,
     reservations: targets.length,
+    waitingSkipped,
     targetCustomers: phone4Set.length,
     registeredCustomers: customers.length,
     unregistered,
@@ -133,11 +140,18 @@ function sendMessage(counts: {
   expired: number;
   failed: number;
   total: number;
+  waitingSkipped: number;
 }): string {
-  if (!counts.total) return "예약한 손님이 없어요. 품목은 픽업가능으로 바꿔 두었습니다.";
+  if (!counts.total) {
+    if (counts.waitingSkipped) {
+      return `예약대기 ${counts.waitingSkipped}명은 알림에서 뺐어요. 품목은 픽업가능으로 바꿔 두었습니다.`;
+    }
+    return "예약한 손님이 없어요. 품목은 픽업가능으로 바꿔 두었습니다.";
+  }
   const parts = [`손님 ${counts.sent}명에게 알림을 보냈어요`];
   if (counts.noSub) parts.push(`알림 안 켠 손님 ${counts.noSub}명`);
   if (counts.unregistered) parts.push(`번호 미등록 ${counts.unregistered}명`);
+  if (counts.waitingSkipped) parts.push(`예약대기 ${counts.waitingSkipped}명 제외`);
   if (counts.expired) parts.push(`구독 만료 ${counts.expired}명`);
   if (counts.failed) parts.push(`전송 실패 ${counts.failed}명`);
   return parts.join(" · ");

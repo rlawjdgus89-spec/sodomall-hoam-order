@@ -43,9 +43,9 @@ export async function POST(request: Request) {
     const item = state.items.find((entry) => entry.id === reservation.itemId);
     if (!item) continue;
     const status: PickupStatus =
-      reservation.status === "ready" || reservation.status === "picked"
+      reservation.status === "picked" || reservation.status === "ready"
         ? reservation.status
-        : item.readyAt
+        : reservation.status === "confirmed" && item.readyAt
           ? "ready"
           : reservation.status;
     lines.push({

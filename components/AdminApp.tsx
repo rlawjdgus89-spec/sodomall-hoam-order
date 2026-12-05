@@ -61,6 +61,7 @@ export default function AdminApp() {
 
   const [busyItem, setBusyItem] = useState<string | null>(null);
   const [sendNotes, setSendNotes] = useState<Record<string, string>>({});
+  const [includeWaiting, setIncludeWaiting] = useState(true);
 
   const [customers, setCustomers] = useState<CustomerRow[]>([]);
   const [customerStats, setCustomerStats] = useState({ total: 0, subscribed: 0 });
@@ -279,7 +280,7 @@ export default function AdminApp() {
       const res = await fetch("/api/admin/push/notify", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-admin-pin": pin },
-        body: JSON.stringify({ itemId: item.id }),
+        body: JSON.stringify({ itemId: item.id, includeWaiting }),
       });
       const result = (await res.json()) as {
         ok?: boolean;
@@ -289,6 +290,7 @@ export default function AdminApp() {
         expired?: number;
         failed?: number;
         targetCustomers?: number;
+        waitingSkipped?: number;
         message?: string;
       };
       if (!res.ok || !result.ok) {
@@ -447,6 +449,18 @@ export default function AdminApp() {
             </div>
           </div>
 
+          <label className="check small" htmlFor="include-waiting">
+            <input
+              id="include-waiting"
+              type="checkbox"
+              checked={includeWaiting}
+              onChange={(event) => setIncludeWaiting(event.target.checked)}
+            />
+            <span>
+              입고 알림에 <b>예약대기(대기자)</b>까지 포함하기
+            </span>
+          </label>
+
           <div className="panel">
             <button className="panel-toggle" onClick={() => setPasteOpen((prev) => !prev)}>
               <span>📋 카톡 주문표 붙여넣어 등록</span>
@@ -542,6 +556,7 @@ export default function AdminApp() {
               const picked = lines.filter((line) => line.status === "picked");
               const status = itemStatus(item, lines);
               const totalQty = active.reduce((sum, line) => sum + line.qty, 0);
+              const waitingCount = active.filter((line) => line.status === "waiting").length;
               const subscribed = active.filter((line) => (data?.pushByPhone4[line.phone4] ?? 0) > 0).length;
               const isOpen = openItemId === item.id;
               const sortedLines = [...lines].sort((a, b) => {
@@ -567,6 +582,7 @@ export default function AdminApp() {
                     {item.price ? <span>{formatPrice(item.price)}</span> : null}
                     <span>
                       예약 {active.length}명 · {totalQty}개
+                      {waitingCount ? ` (대기 ${waitingCount}명)` : ""}
                     </span>
                     {picked.length ? <span>픽업완료 {picked.length}</span> : null}
                     {subscribed ? <span className="push-on">🔔 알림 {subscribed}명</span> : null}
