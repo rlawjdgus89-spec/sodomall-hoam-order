@@ -22,7 +22,10 @@ export const IWINV_DEFAULT_BASE = "https://sodomall1.iwinv.net/api.php";
 
 /** 실제 주소 — 테스트·점검 때는 IWINV_API_BASE로 바꿀 수 있습니다. */
 export function iwinvBase(): string {
-  return String(process.env.IWINV_API_BASE ?? "").trim() || IWINV_DEFAULT_BASE;
+  // 폰(브라우저)에서도 이 파일을 함께 쓰므로 process가 없는 곳에서도 터지지 않게 합니다.
+  const fromEnv =
+    typeof process !== "undefined" ? String(process.env?.IWINV_API_BASE ?? "").trim() : "";
+  return fromEnv || IWINV_DEFAULT_BASE;
 }
 
 /** 사이트 `orders` 목록이 돌려주는 줄 (필요한 칸만 적었습니다) */
@@ -162,6 +165,28 @@ async function readJson(res: Response): Promise<unknown> {
   }
 }
 
+/**
+ * 한 요청이 끝없이 매달리지 않게 15초 신호를 만듭니다.
+ * 폰 브라우저에는 `AbortSignal.timeout`이 없는 경우도 있어 `AbortController`로 대신합니다.
+ */
+function timeoutSignal(ms: number): AbortSignal | undefined {
+  const globals = globalThis as unknown as {
+    AbortSignal?: { timeout?: (ms: number) => AbortSignal };
+    AbortController?: new () => AbortController;
+  };
+  try {
+    if (globals.AbortSignal && typeof globals.AbortSignal.timeout === "function") {
+      return globals.AbortSignal.timeout(ms);
+    }
+  } catch {
+    /* 아래 AbortController로 */
+  }
+  if (!globals.AbortController) return undefined;
+  const controller = new globals.AbortController();
+  setTimeout(() => controller.abort(), ms);
+  return controller.signal;
+}
+
 /** 지점 계정으로 로그인 → access_token */
 export async function iwinvLogin(
   base: string,
@@ -175,7 +200,7 @@ export async function iwinvLogin(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username: creds.id, password: creds.pw }),
       cache: "no-store",
-      signal: AbortSignal.timeout(15000),
+      signal: timeoutSignal(15000),
     });
   } catch {
     throw new IwinvError("network", "소도몰 장부에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.");
@@ -230,7 +255,7 @@ async function fetchOrdersPage(
       {
         headers: { Authorization: `Bearer ${session.token}`, "Content-Type": "application/json" },
         cache: "no-store",
-        signal: AbortSignal.timeout(15000),
+        signal: timeoutSignal(15000),
       },
     );
   } catch {
@@ -262,6 +287,19 @@ export interface CollectOptions {
   maxRows?: number;
   /** 서버리스 시간 제한 안에서 끝내기 위한 전체 제한 시간(ms, 기본 45초) */
   deadlineMs?: number;
+  /** 진행 상황 알림 (선택) */
+  onProgress?: (event: IwinvProgress) => void;
+}
+
+/** 화면에 진행 상황을 보여 주기 위한 알림 (폰에서 직접 불러올 때) */
+export interface IwinvProgress {
+  stage: "login" | "page";
+  /** page 단계에서 어느 상태를 받는 중인지 (reserved·picked_up·no_show·cancelled) */
+  status?: string;
+  /** 지금까지 받은 페이지 수 */
+  page?: number;
+  /** 지금까지 모은 주문 수 */
+  rows?: number;
 }
 
 export interface CollectResult {
@@ -283,15 +321,45 @@ export interface CollectResult {
 
 const CLOSED_STATUSES = ["picked_up", "no_show", "cancelled"] as const;
 
+/** 사이트에서 받은 **원본 줄**까지 함께 돌려주는 결과 (폰에서 받아 서버로 넘길 때 씁니다) */
+export interface CollectRawResult {
+  rows: IwinvOrderRow[];
+  fetched: number;
+  mapped: number;
+  skippedOld: number;
+  duplicateRows: number;
+  truncated: boolean;
+  pages: number;
+  branchName: string;
+  username: string;
+}
+
+interface CollectedEntry {
+  raw: IwinvOrderRow;
+  mapped: CsvOrderRow;
+}
+
+interface CollectAll {
+  entries: CollectedEntry[];
+  fetched: number;
+  skippedOld: number;
+  duplicateRows: number;
+  truncated: boolean;
+  pages: number;
+  branchName: string;
+  username: string;
+}
+
 /**
- * 사이트 장부에서 지금 다뤄야 할 주문만 받아 옵니다.
+ * 장부에서 주문을 모으는 본체 — 원본 줄과 우리 모양(`CsvOrderRow`)을 짝지어 둡니다.
+ * 서버(기존 경로)와 폰(직접 연결)이 같은 규칙을 쓰도록 한 곳에 모았습니다.
  *
  * - **예약(미픽업)** 은 전부 받습니다. (지금 손님이 찾아갈 물건)
  * - **픽업완료·노쇼·취소** 는 최근 `closedDays`일 안에 만들어진 것만 받습니다.
  *   (과거 몇 년치 13,000여 건까지 받아 오면 앱이 무거워집니다)
  * - 같은 예약 ID는 한 번만 남깁니다.
  */
-export async function collectIwinvOrders(opts: CollectOptions): Promise<CollectResult> {
+async function collectEntries(opts: CollectOptions): Promise<CollectAll> {
   const base = opts.base || IWINV_DEFAULT_BASE;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const now = opts.now ?? new Date();
@@ -303,13 +371,14 @@ export async function collectIwinvOrders(opts: CollectOptions): Promise<CollectR
   const cutoff = now.getTime() - closedDays * 24 * 60 * 60 * 1000;
   const today = new Date(now.getTime() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
+  opts.onProgress?.({ stage: "login" });
   const session = await iwinvLogin(base, opts.creds, fetchImpl);
   const wanted: { status: string; recentOnly: boolean }[] = [
     { status: "reserved", recentOnly: false },
     ...CLOSED_STATUSES.map((status) => ({ status, recentOnly: true })),
   ];
 
-  const seen = new Map<string, CsvOrderRow>();
+  const seen = new Map<string, CollectedEntry>();
   let fetched = 0;
   let pages = 0;
   let skippedOld = 0;
@@ -322,6 +391,7 @@ export async function collectIwinvOrders(opts: CollectOptions): Promise<CollectR
     let statusTotal: number | null = null;
     let reachedEnd = false;
     while (pageCount < maxPages && seen.size < maxRows && Date.now() < deadline) {
+      opts.onProgress?.({ stage: "page", status, page: pages + 1, rows: seen.size });
       const page = await fetchOrdersPage(base, session, status, offset, pageSize, fetchImpl);
       pages += 1;
       pageCount += 1;
@@ -350,7 +420,7 @@ export async function collectIwinvOrders(opts: CollectOptions): Promise<CollectR
           duplicateRows += 1;
           continue;
         }
-        seen.set(key, mapped);
+        seen.set(key, { raw, mapped });
       }
 
       offset += page.rows.length;
@@ -373,15 +443,49 @@ export async function collectIwinvOrders(opts: CollectOptions): Promise<CollectR
   }
 
   return {
-    rows: [...seen.values()],
+    entries: [...seen.values()],
     fetched,
-    mapped: seen.size,
     skippedOld,
     duplicateRows,
     truncated,
     pages,
     branchName: session.branchName,
     username: session.username,
+  };
+}
+
+/** 장부 주문을 우리 주문 모양으로 바꿔 돌려줍니다. (서버에서 바로 반영할 때) */
+export async function collectIwinvOrders(opts: CollectOptions): Promise<CollectResult> {
+  const all = await collectEntries(opts);
+  return {
+    rows: all.entries.map((entry) => entry.mapped),
+    fetched: all.fetched,
+    mapped: all.entries.length,
+    skippedOld: all.skippedOld,
+    duplicateRows: all.duplicateRows,
+    truncated: all.truncated,
+    pages: all.pages,
+    branchName: all.branchName,
+    username: all.username,
+  };
+}
+
+/**
+ * 사이트에서 받은 **원본 줄**을 그대로 돌려줍니다. (폰에서 직접 받아 서버로 넘길 때)
+ * 원본을 넘기면 서버가 `mapIwinvOrder`로 한 번만 바꾸므로, 규칙이 두 벌이 되지 않습니다.
+ */
+export async function collectIwinvRawRows(opts: CollectOptions): Promise<CollectRawResult> {
+  const all = await collectEntries(opts);
+  return {
+    rows: all.entries.map((entry) => entry.raw),
+    fetched: all.fetched,
+    mapped: all.entries.length,
+    skippedOld: all.skippedOld,
+    duplicateRows: all.duplicateRows,
+    truncated: all.truncated,
+    pages: all.pages,
+    branchName: all.branchName,
+    username: all.username,
   };
 }
 
