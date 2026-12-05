@@ -6,6 +6,11 @@ import type { StoreState } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
+/**
+ * 소도몰 장부(`sodomall1.iwinv.net`)가 해외 서버의 로그인을 401로 막아서,
+ * 이 함수만 서울 리전(icn1)에서 실행합니다. (Vercel 기본값은 미국 iad1)
+ */
+export const preferredRegion = "icn1";
 
 function noStore(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
