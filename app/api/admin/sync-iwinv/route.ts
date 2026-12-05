@@ -154,10 +154,7 @@ export async function POST(request: Request) {
           : error.code === "role"
             ? "지점 계정만 불러올 수 있어요. 소도몰 지점 아이디로 저장해 주세요."
             : error.message;
-      return noStore(
-        { ...statusPayload(state), error: message, code: error.code, debugStatus: error.status ?? null, debugMessage: error.message },
-        error.code === "auth" ? 401 : 502,
-      );
+      return noStore({ ...statusPayload(state), error: message, code: error.code }, error.code === "auth" ? 401 : 502);
     }
     return noStore(
       { ...statusPayload(state), error: "장부를 불러오지 못했어요. 잠시 후 다시 시도해 주세요." },

@@ -215,11 +215,7 @@ export async function iwinvLogin(
   } | null;
 
   if (res.status === 401 || res.status === 400) {
-    throw new IwinvError(
-      "auth",
-      `소도몰 지점 아이디·비밀번호가 맞지 않아요. [debug ${res.status}] ${String((body as { detail?: string } | null)?.detail ?? "").slice(0, 120)}`,
-      res.status,
-    );
+    throw new IwinvError("auth", "소도몰 지점 아이디·비밀번호가 맞지 않아요.", res.status);
   }
   if (!res.ok) {
     throw new IwinvError("http", body?.detail || `소도몰 장부가 응답하지 않아요 (HTTP ${res.status})`, res.status);
@@ -255,7 +251,16 @@ async function fetchOrdersPage(
   let res: Response;
   try {
     res = await fetchImpl(
-      apiUrl(base, "orders", { limit, offset, status, sort: "created_at", sort_dir: "desc" }),
+      // 사이트는 주문 조회에서 토큰을 쿼리(access_token)로 받습니다.
+      // (Authorization 헤더만 보내면 401 "인증이 필요합니다" 가 돌아옵니다)
+      apiUrl(base, "orders", {
+        limit,
+        offset,
+        status,
+        sort: "created_at",
+        sort_dir: "desc",
+        access_token: session.token,
+      }),
       {
         headers: { Authorization: `Bearer ${session.token}`, "Content-Type": "application/json" },
         cache: "no-store",
