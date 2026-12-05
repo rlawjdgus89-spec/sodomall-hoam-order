@@ -32,15 +32,72 @@ export async function vapidSource(): Promise<"env" | "generated"> {
   return process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY ? "env" : "generated";
 }
 
+/** VAPID_SUBJECT가 비었거나 형식이 틀렸을 때 쓰는 기본 값 */
+export const DEFAULT_VAPID_SUBJECT = "mailto:sodomall-hoam@example.com";
+
+/**
+ * VAPID_SUBJECT 방어 처리.
+ *
+ * web-push의 setVapidDetails는 subject가 `mailto:...` 또는 `https://...` URL이 아니면
+ * 그 자리에서 예외를 던집니다. 그러면 알림이 한 건도 나가지 않고, 발송 API도 통째로 실패합니다.
+ * Vercel 환경변수에 `sodomall@naver.com` 처럼 mailto: 없이 넣는 실수가 흔해서
+ * 아래처럼 자동으로 고쳐 씁니다.
+ *   - "sodomall@naver.com"      → "mailto:sodomall@naver.com"
+ *   - "mailto:" (주소 없음)      → 기본 값
+ *   - "http://..."              → "https://..." 로 바꿈 (web-push는 https만 허용)
+ *   - 그 밖의 알아볼 수 없는 값   → 기본 값
+ */
+export function normalizeVapidSubject(raw?: string | null): string {
+  const value = (raw ?? "").trim();
+  if (!value) return DEFAULT_VAPID_SUBJECT;
+
+  // 이미 mailto: 로 시작 — 주소가 비어 있으면 기본 값
+  if (/^mailto:/i.test(value)) {
+    const address = value.slice(7).trim();
+    return address ? `mailto:${address}` : DEFAULT_VAPID_SUBJECT;
+  }
+
+  // https:// 주소는 그대로 사용
+  if (/^https:\/\//i.test(value)) return value;
+
+  // http:// 는 https:// 로 승격
+  if (/^http:\/\//i.test(value)) {
+    const upgraded = value.replace(/^http:\/\//i, "https://");
+    try {
+      new URL(upgraded);
+      return upgraded;
+    } catch {
+      return DEFAULT_VAPID_SUBJECT;
+    }
+  }
+
+  // 메일 주소만 적힌 경우 mailto: 를 붙임
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return `mailto:${value}`;
+
+  // 도메인만 적힌 경우(예: "sodomall-hoam.vercel.app") https:// 로
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(value)) return `https://${value}`;
+
+  return DEFAULT_VAPID_SUBJECT;
+}
+
 let configuredFor = "";
 
 async function configure(): Promise<void> {
   const keys = await getVapidKeys();
-  const subject = process.env.VAPID_SUBJECT?.trim() || "mailto:sodomall-hoam@example.com";
+  const subject = normalizeVapidSubject(process.env.VAPID_SUBJECT);
   const stamp = `${subject}|${keys.publicKey}|${keys.privateKey.slice(0, 16)}`;
   if (configuredFor === stamp) return;
-  webpush.setVapidDetails(subject, keys.publicKey, keys.privateKey);
-  configuredFor = stamp;
+
+  try {
+    webpush.setVapidDetails(subject, keys.publicKey, keys.privateKey);
+    configuredFor = stamp;
+  } catch (error) {
+    // 그래도 거부되면(예상 못 한 값) 기본 값으로 한 번 더 시도합니다.
+    // 여기서 또 실패하면 아래 sendToSubscription의 catch가 원인을 기록합니다.
+    console.warn("[push] VAPID_SUBJECT를 그대로 쓸 수 없어 기본 값으로 바꿉니다:", sanitizePushError(error instanceof Error ? error.message : String(error)));
+    webpush.setVapidDetails(DEFAULT_VAPID_SUBJECT, keys.publicKey, keys.privateKey);
+    configuredFor = `${DEFAULT_VAPID_SUBJECT}|${keys.publicKey}|${keys.privateKey.slice(0, 16)}`;
+  }
 }
 
 export interface PushPayload {
@@ -55,13 +112,46 @@ export interface SendResult {
   ok: boolean;
   /** 구독이 만료·삭제된 경우 (404/410) */
   expired: boolean;
+  /** 푸시 서비스가 돌려준 HTTP 상태 코드 (설정 오류면 없음) */
   statusCode?: number;
+  /** 구독 endpoint의 호스트만 (경로·토큰 제외) */
+  host?: string;
+  /** 실패 원인 메시지 — URL·긴 토큰은 가린 상태 */
   error?: string;
 }
 
-export async function sendToSubscription(subscription: PushSubscriptionRecord, payload: PushPayload): Promise<SendResult> {
-  await configure();
+/** endpoint에서 호스트만 뽑습니다. 전체 URL·토큰은 로그에 남기지 않습니다. */
+export function endpointHost(endpoint: string): string | undefined {
   try {
+    return new URL(endpoint).host;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 에러 메시지에서 개인정보가 될 수 있는 부분을 지웁니다.
+ * - 전체 URL → [호스트] 로 치환
+ * - 40자 이상의 긴 토큰/base64 문자열 → ***
+ * - 300자에서 자름
+ */
+export function sanitizePushError(message: string): string {
+  return message
+    .replace(/https?:\/\/[^\s"'<>)]+/g, (url) => {
+      try {
+        return `[${new URL(url).host}]`;
+      } catch {
+        return "[링크]";
+      }
+    })
+    .replace(/[A-Za-z0-9_-]{40,}/g, "***")
+    .slice(0, 300);
+}
+
+export async function sendToSubscription(subscription: PushSubscriptionRecord, payload: PushPayload): Promise<SendResult> {
+  const host = endpointHost(subscription.endpoint);
+  try {
+    await configure();
     await webpush.sendNotification(
       {
         endpoint: subscription.endpoint,
@@ -70,15 +160,22 @@ export async function sendToSubscription(subscription: PushSubscriptionRecord, p
       JSON.stringify(payload),
       { TTL: 60 * 60 * 24 },
     );
-    return { ok: true, expired: false };
+    return { ok: true, expired: false, host };
   } catch (error) {
     const statusCode = (error as { statusCode?: number }).statusCode;
     const expired = statusCode === 404 || statusCode === 410;
+
+    const rawBody = (error as { body?: unknown }).body;
+    const bodyText = typeof rawBody === "string" ? rawBody : rawBody ? JSON.stringify(rawBody) : "";
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    const message = sanitizePushError([rawMessage, bodyText].filter(Boolean).join(" · "));
+
     return {
       ok: false,
       expired,
       statusCode,
-      error: error instanceof Error ? error.message : String(error),
+      host,
+      error: message || "알 수 없는 오류",
     };
   }
 }

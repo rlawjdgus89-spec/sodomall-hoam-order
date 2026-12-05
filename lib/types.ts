@@ -15,6 +15,20 @@ export type PickupStatus = "waiting" | "confirmed" | "ready" | "picked";
 // ready      = 픽업가능  (입고 완료 · 알림 발송)
 // picked     = 픽업완료
 
+/**
+ * 알림 전송 실패 한 건의 원인.
+ * 개인정보 보호를 위해 구독 endpoint 전체 URL·토큰은 담지 않고
+ * 호스트명 · HTTP 상태 코드 · 푸시 서비스가 돌려준 짧은 메시지만 남깁니다.
+ */
+export interface PushLogError {
+  /** 푸시 서비스가 돌려준 HTTP 상태 코드 (예: 400, 401, 403, 410, 413). 없으면 설정 오류 */
+  statusCode?: number;
+  /** 구독 endpoint의 호스트만 (예: fcm.googleapis.com) — 경로·토큰 제외 */
+  host?: string;
+  /** 푸시 서비스 응답 본문 또는 에러 메시지 (URL·긴 토큰은 가림) */
+  message: string;
+}
+
 export interface PushSubscriptionRecord {
   endpoint: string;
   keys: { p256dh: string; auth: string };
@@ -74,6 +88,10 @@ export interface PushLog {
   expired: number;
   /** 전송에 실패한 손님 수 */
   failed: number;
+  /** 실패가 난 경우 마지막 실패 원인 (성공만 한 로그에는 없습니다) */
+  lastError?: PushLogError;
+  /** 실패 원인 최대 5건 (위와 같은 내용의 목록) */
+  errors?: PushLogError[];
   at: string;
 }
 

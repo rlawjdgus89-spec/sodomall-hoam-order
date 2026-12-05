@@ -297,12 +297,17 @@ export default function AdminApp() {
         targetCustomers?: number;
         waitingSkipped?: number;
         message?: string;
+        lastError?: { statusCode?: number; host?: string; message: string } | null;
       };
       if (!res.ok || !result.ok) {
         setSendNotes((prev) => ({ ...prev, [item.id]: result.error ?? "알림을 보내지 못했어요." }));
         return;
       }
-      setSendNotes((prev) => ({ ...prev, [item.id]: result.message ?? "알림을 보냈어요" }));
+      // 실패가 있으면 화면에서 바로 원인을 볼 수 있게 한 줄 덧붙임
+      const reason = result.failed && result.lastError
+        ? ` · 원인 ${result.lastError.statusCode ?? "-"}${result.lastError.host ? ` ${result.lastError.host}` : ""} ${result.lastError.message}`
+        : "";
+      setSendNotes((prev) => ({ ...prev, [item.id]: `${result.message ?? "알림을 보냈어요"}${reason}` }));
       setToast(result.message ?? "알림을 보냈어요");
       void load(pin);
     } catch {
@@ -726,6 +731,12 @@ export default function AdminApp() {
                 <div>
                   <b>{log.itemName}</b>
                   <span className="c-sub">{shortDateTime(log.at)}</span>
+                  {log.lastError ? (
+                    <span className="log-error">
+                      실패 원인 {log.lastError.statusCode ?? "-"}
+                      {log.lastError.host ? ` · ${log.lastError.host}` : ""} · {log.lastError.message}
+                    </span>
+                  ) : null}
                 </div>
                 <span className="log-nums">
                   받음 {log.sent} · 알림꺼짐 {log.noSub}

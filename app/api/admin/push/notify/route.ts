@@ -2,6 +2,7 @@ import { isAdmin, unauthorized } from "@/lib/auth";
 import { STORE } from "@/lib/catalog";
 import { sendToSubscription } from "@/lib/push";
 import { getState, newId, saveState } from "@/lib/store";
+import type { PushLogError } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -56,6 +57,8 @@ export async function POST(request: Request) {
   let expired = 0;
   let failed = 0;
   const expiredEndpoints = new Set<string>();
+  // 실패 원인 기록 — 개인정보(전체 endpoint·토큰)는 담지 않고 상태코드·호스트·메시지만
+  const failures: PushLogError[] = [];
 
   const arrival = item.arrivalDate ? ` (${item.arrivalDate} 입고)` : "";
   const custom = String(body.message ?? "").trim().slice(0, 80);
@@ -81,7 +84,14 @@ export async function POST(request: Request) {
       else if (result.expired) {
         sawExpired = true;
         expiredEndpoints.add(subscription.endpoint);
-      } else sawFailure = true;
+      } else {
+        sawFailure = true;
+        failures.push({
+          statusCode: result.statusCode,
+          host: result.host,
+          message: result.error ?? "알 수 없는 오류",
+        });
+      }
     }
     if (delivered) sent += 1;
     else if (sawExpired) expired += 1;
@@ -99,6 +109,9 @@ export async function POST(request: Request) {
 
   const unregistered = Math.max(0, phone4Set.length - customers.length);
 
+  const loggedErrors = failures.slice(0, 5);
+  const lastError = failures.length ? failures[failures.length - 1] : undefined;
+
   state.pushLogs = [
     {
       id: newId("l"),
@@ -109,6 +122,7 @@ export async function POST(request: Request) {
       unregistered,
       expired,
       failed,
+      ...(lastError ? { lastError, errors: loggedErrors } : {}),
       at: now,
     },
     ...state.pushLogs,
@@ -129,6 +143,8 @@ export async function POST(request: Request) {
     noSub,
     expired,
     failed,
+    errors: loggedErrors,
+    lastError: lastError ?? null,
     message: sendMessage(counts),
   });
 }
