@@ -80,7 +80,7 @@ export default function AdminApp() {
       if (ordersRes.status === 401 || customersRes.status === 401) {
         sessionStorage.removeItem(PIN_KEY);
         setPin(null);
-        setLoginError("로그인이 풀렸어요. PIN을 다시 넣어 주세요.");
+        setLoginError("로그인이 풀렸어요. 비밀번호를 다시 넣어 주세요.");
         return;
       }
       const ordersData = (await ordersRes.json()) as AdminData;
@@ -119,23 +119,28 @@ export default function AdminApp() {
   }, [toast]);
 
   async function login() {
+    const candidate = pinInput.trim();
+    if (!candidate) {
+      setLoginError("사장님 비밀번호를 넣어 주세요.");
+      return;
+    }
     setLoginError(null);
     setChecking(true);
     try {
       const res = await fetch("/api/admin/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pin: pinInput }),
+        body: JSON.stringify({ pin: candidate }),
       });
       if (!res.ok) {
-        setLoginError("PIN이 맞지 않아요. 다시 확인해 주세요.");
+        setLoginError("비밀번호가 맞지 않아요. 다시 확인해 주세요.");
         return;
       }
-      sessionStorage.setItem(PIN_KEY, pinInput);
-      setPin(pinInput);
+      sessionStorage.setItem(PIN_KEY, candidate);
+      setPin(candidate);
       setPinInput("");
       setToast("사장님 화면에 들어왔어요");
-      void load(pinInput);
+      void load(candidate);
     } catch {
       setLoginError("연결이 안 돼요. 잠시 후 다시 시도해 주세요.");
     } finally {
@@ -359,20 +364,22 @@ export default function AdminApp() {
         <div className="login-wrap">
           <h1>사장님 로그인</h1>
           <p>
-            픽업 주문·알림 관리 화면이에요. PIN을 넣어 주세요.
-            <br />
-            처음 설정은 <b>1234</b>, 배포할 때 환경변수 <b>ADMIN_PIN</b>으로 바꿀 수 있어요.
+            픽업 주문·알림 관리 화면이에요. 사장님 비밀번호를 넣어 주세요.
           </p>
           <input
             className="pin-input"
+            type="password"
             value={pinInput}
-            onChange={(event) => setPinInput(event.target.value.replace(/\D/g, "").slice(0, 12))}
+            onChange={(event) => setPinInput(event.target.value.slice(0, 64))}
             onKeyDown={(event) => {
               if (event.key === "Enter") void login();
             }}
-            placeholder="••••"
-            inputMode="numeric"
-            aria-label="사장님 PIN"
+            placeholder="사장님 비밀번호"
+            autoComplete="current-password"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            aria-label="사장님 비밀번호"
           />
           {loginError ? <p className="error">{loginError}</p> : null}
           <button className="primary" onClick={login} disabled={checking}>

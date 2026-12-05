@@ -3,7 +3,7 @@ export function adminPin(): string {
 }
 
 export function isAdmin(request: Request): boolean {
-  return request.headers.get("x-admin-pin") === adminPin();
+  return request.headers.get("x-admin-pin")?.trim() === adminPin();
 }
 
 export function unauthorized(): Response {
