@@ -376,15 +376,18 @@ a {
 }
 
 .phone4-input {
-  flex: 1;
-  padding: 14px 12px;
+  flex: 1 1 0%;
+  min-width: 0;
+  width: 100%;
+  padding: 14px 10px;
   border-radius: 14px;
   border: 1px solid var(--line);
   background: #fff;
   outline: none;
   font-size: 24px;
   font-weight: 800;
-  letter-spacing: 0.35em;
+  letter-spacing: 0.3em;
+  text-indent: 0.3em; /* 마지막 글자 뒤 자간만큼 왼쪽으로 밀려 보이는 것 보정 */
   text-align: center;
 }
 
@@ -395,8 +398,9 @@ a {
 
 .search-btn {
   flex: 0 0 auto;
-  min-width: 88px;
-  padding: 0 18px;
+  min-width: 84px;
+  padding: 0 16px;
+  white-space: nowrap;
   border-radius: 14px;
   background: var(--ink);
   color: #fff;
