@@ -39,10 +39,11 @@ test("예전 기록(결제 칸이 없던 줄)도 결제 상태·픽업일시를 
   assert.equal(parsed.nickname, undefined);
 });
 
-test("id·품목·뒷4자리가 없는 줄은 버린다", () => {
+test("id·품목이 없는 줄은 버리고, 뒷번호가 짧은 기록은 살린다", () => {
   assert.equal(normalizeReservation(null), null);
   assert.equal(normalizeReservation({ id: "", itemId: "i1", phone4: "0995" }), null);
-  assert.equal(normalizeReservation({ id: "r1", itemId: "i1", phone4: "95" }), null);
+  assert.equal(normalizeReservation({ id: "r1", itemId: "", phone4: "0995" }), null);
+  assert.equal(normalizeReservation({ id: "r1", itemId: "i1", phone4: "95" }).phone4, "95");
 });
 
 test("상태·결제·메모를 한 줄에서 바꾼다 (픽업일시 기록·되돌리기 포함)", () => {

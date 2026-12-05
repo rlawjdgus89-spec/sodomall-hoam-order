@@ -40,7 +40,8 @@ export function normalizeReservation(raw: unknown): Reservation | null {
   const id = typeof value.id === "string" ? value.id : "";
   const itemId = typeof value.itemId === "string" ? value.itemId : "";
   const phone4 = String(value.phone4 ?? "").replace(/\D/g, "").slice(-4);
-  if (!id || !itemId || phone4.length !== 4) return null;
+  // id·품목이 없는 줄만 버립니다. 뒷번호가 짧은 기록도 지우지 않고 그대로 살립니다.
+  if (!id || !itemId) return null;
 
   const qtyRaw = Math.floor(Number(value.qty ?? 1));
   const qty = Number.isFinite(qtyRaw) && qtyRaw > 0 && qtyRaw <= 9999 ? qtyRaw : 1;
