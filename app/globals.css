@@ -2332,6 +2332,7 @@ a {
 
 .ofilter .mini {
   flex: 0 0 auto;
+  width: auto;
   height: 38px;
   padding: 0 13px;
   border-radius: 9px;
