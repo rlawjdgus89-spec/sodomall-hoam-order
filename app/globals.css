@@ -199,6 +199,68 @@ a {
   margin-top: 14px;
 }
 
+/* 영업시간 바로 아래 픽업 안내 */
+.hero-pickup {
+  position: relative;
+  margin-top: 12px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  display: grid;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.9);
+  word-break: keep-all;
+}
+
+.hero-pickup-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.hero-pickup-ico {
+  flex: 0 0 auto;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.hero-pickup-row b {
+  font-weight: 800;
+  color: #fff;
+}
+
+.hero-pickup-note {
+  display: block;
+  margin-top: 1px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.hero-pickup-note strong {
+  font-weight: 800;
+  color: #ffe9a8;
+}
+
+@media (max-width: 360px) {
+  .hero-pickup {
+    padding: 8px 10px;
+    font-size: 12px;
+    letter-spacing: -0.01em;
+  }
+
+  .hero-pickup-ico {
+    font-size: 12px;
+  }
+
+  .hero-pickup-note {
+    font-size: 11px;
+  }
+}
+
 .hero-chip {
   display: inline-flex;
   align-items: center;

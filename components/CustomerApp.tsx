@@ -505,6 +505,27 @@ export default function CustomerApp() {
         <p>
           {STORE.hours} · {STORE.closed}
         </p>
+        <div className="hero-pickup" aria-label="픽업 안내">
+          <div className="hero-pickup-row">
+            <span className="hero-pickup-ico" aria-hidden>
+              🥗
+            </span>
+            <span>
+              <b>신선식품</b>(냉장·야채·과일 등) <b>당일 픽업</b>
+            </span>
+          </div>
+          <div className="hero-pickup-row">
+            <span className="hero-pickup-ico" aria-hidden>
+              📦
+            </span>
+            <span>
+              <b>실온·냉동 입고일 포함 3일 픽업</b>
+              <span className="hero-pickup-note">
+                이후 현장판매 전환 · <strong>노쇼 금지</strong>
+              </span>
+            </span>
+          </div>
+        </div>
       </header>
 
       <div className="tab-pair" role="tablist" aria-label="메뉴">
