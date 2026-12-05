@@ -1,0 +1,144 @@
+import { isAdmin, unauthorized } from "@/lib/auth";
+import { STORE } from "@/lib/catalog";
+import { sendToSubscription } from "@/lib/push";
+import { getState, newId, saveState } from "@/lib/store";
+
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+function noStore(data: unknown, status = 200): Response {
+  return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+/**
+ * [입고 완료 · 무료 알림 보내기]
+ * 품목 상태를 '픽업가능'으로 바꾸고, 그 품목을 예약한 손님 중 알림을 켜 둔 분들께
+ * 웹 푸시를 보냅니다. 예약자 수 기준으로 성공/알림 꺼짐/번호 미등록/만료/실패를 돌려줍니다.
+ */
+export async function POST(request: Request) {
+  if (!isAdmin(request)) return unauthorized();
+
+  let body: { itemId?: string; message?: string };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return noStore({ error: "요청을 읽지 못했어요." }, 400);
+  }
+
+  const itemId = String(body.itemId ?? "");
+  if (!itemId) return noStore({ error: "알림을 보낼 품목을 골라 주세요." }, 400);
+
+  const state = await getState();
+  const item = state.items.find((entry) => entry.id === itemId);
+  if (!item) return noStore({ error: "품목을 찾지 못했어요." }, 404);
+
+  const now = new Date().toISOString();
+  item.readyAt = now;
+  item.updatedAt = now;
+
+  const targets = state.reservations.filter((entry) => entry.itemId === itemId && entry.status !== "picked");
+  for (const reservation of targets) {
+    reservation.status = "ready";
+    reservation.updatedAt = now;
+  }
+
+  const phone4Set = [...new Set(targets.map((entry) => entry.phone4))];
+  const customers = state.customers.filter((customer) => phone4Set.includes(customer.phone4));
+
+  let sent = 0;
+  let noSub = 0;
+  let expired = 0;
+  let failed = 0;
+  const expiredEndpoints = new Set<string>();
+
+  const arrival = item.arrivalDate ? ` (${item.arrivalDate} 입고)` : "";
+  const custom = String(body.message ?? "").trim().slice(0, 80);
+
+  for (const customer of customers) {
+    const subscriptions = customer.pushSubscriptions ?? [];
+    if (!subscriptions.length) {
+      noSub += 1;
+      continue;
+    }
+    let delivered = false;
+    let sawExpired = false;
+    let sawFailure = false;
+    for (const subscription of subscriptions) {
+      const result = await sendToSubscription(subscription, {
+        title: `🧺 ${STORE.name} · 픽업 가능`,
+        body: custom || `${item.name}${arrival} 들어왔어요. 영업시간 안에 매장에서 찾아가 주세요!`,
+        url: `/?p=${customer.phone4}`,
+        tag: `hoam-item-${item.id}`,
+        icon: "/icon-192.png",
+      });
+      if (result.ok) delivered = true;
+      else if (result.expired) {
+        sawExpired = true;
+        expiredEndpoints.add(subscription.endpoint);
+      } else sawFailure = true;
+    }
+    if (delivered) sent += 1;
+    else if (sawExpired) expired += 1;
+    else if (sawFailure) failed += 1;
+  }
+
+  // 만료된 구독은 정리해 둡니다.
+  if (expiredEndpoints.size) {
+    for (const customer of state.customers) {
+      customer.pushSubscriptions = (customer.pushSubscriptions ?? []).filter(
+        (subscription) => !expiredEndpoints.has(subscription.endpoint),
+      );
+    }
+  }
+
+  const unregistered = Math.max(0, phone4Set.length - customers.length);
+
+  state.pushLogs = [
+    {
+      id: newId("l"),
+      itemId: item.id,
+      itemName: item.name,
+      sent,
+      noSub,
+      unregistered,
+      expired,
+      failed,
+      at: now,
+    },
+    ...state.pushLogs,
+  ].slice(0, 50);
+
+  await saveState(state);
+
+  const counts = { sent, noSub, unregistered, expired, failed, total: phone4Set.length };
+  return noStore({
+    ok: true,
+    item,
+    reservations: targets.length,
+    targetCustomers: phone4Set.length,
+    registeredCustomers: customers.length,
+    unregistered,
+    sent,
+    noSub,
+    expired,
+    failed,
+    message: sendMessage(counts),
+  });
+}
+
+function sendMessage(counts: {
+  sent: number;
+  noSub: number;
+  unregistered: number;
+  expired: number;
+  failed: number;
+  total: number;
+}): string {
+  if (!counts.total) return "예약한 손님이 없어요. 품목은 픽업가능으로 바꿔 두었습니다.";
+  const parts = [`손님 ${counts.sent}명에게 알림을 보냈어요`];
+  if (counts.noSub) parts.push(`알림 안 켠 손님 ${counts.noSub}명`);
+  if (counts.unregistered) parts.push(`번호 미등록 ${counts.unregistered}명`);
+  if (counts.expired) parts.push(`구독 만료 ${counts.expired}명`);
+  if (counts.failed) parts.push(`전송 실패 ${counts.failed}명`);
+  return parts.join(" · ");
+}

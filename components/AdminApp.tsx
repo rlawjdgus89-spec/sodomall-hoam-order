@@ -1,77 +1,95 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { CATEGORIES, CATEGORY_LABEL, STATUS_LABEL, formatPrice, timeAgo } from "@/lib/catalog";
-import type { Order, OrderStatus, Product, ProductCategory, ProductKind } from "@/lib/types";
+import { STATUS_LABEL, formatPrice, prettyArrival, shortDate, shortDateTime, timeAgo } from "@/lib/catalog";
+import { describeParse, parseOrdersText, type ParseResult } from "@/lib/orderText";
+import type { PickupItem, PickupStatus, PushLog, Reservation } from "@/lib/types";
 
-type Tab = "orders" | "products" | "sales";
-type Filter = "all" | OrderStatus;
+type Tab = "pickup" | "contacts" | "log";
 
-const PIN_KEY = "hoam.admin.pin";
+const PIN_KEY = "hoam.admin.pin.v2";
 
-const NEXT_STATUS: Record<OrderStatus, OrderStatus | null> = {
-  received: "ready",
-  ready: "done",
-  done: null,
-  canceled: null,
-};
-
-const NEXT_LABEL: Record<OrderStatus, string> = {
-  received: "준비완료로",
-  ready: "픽업완료로",
-  done: "픽업완료",
-  canceled: "취소됨",
-};
-
-function timeOf(iso: string): string {
-  return new Date(iso).toLocaleTimeString("ko-KR", {
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZone: "Asia/Seoul",
-  });
+interface CustomerRow {
+  id: string;
+  phone: string;
+  phone4: string;
+  pushDevices: number;
+  consentAt: string;
+  createdAt: string;
 }
 
-function dayKey(iso: string | Date): string {
-  return new Date(iso).toLocaleDateString("ko-KR", { timeZone: "Asia/Seoul" });
+interface AdminData {
+  items: PickupItem[];
+  reservations: Reservation[];
+  pushLogs: PushLog[];
+  pushByPhone4: Record<string, number>;
+  stats: {
+    items: number;
+    reservations: number;
+    ready: number;
+    picked: number;
+    customers: number;
+    subscribedCustomers: number;
+  };
+  mode: "upstash" | "temporary";
+  vapid: "env" | "generated";
+}
+
+function itemStatus(item: PickupItem, lines: Reservation[]): PickupStatus {
+  if (item.readyAt) return "ready";
+  if (lines.some((line) => line.status === "confirmed")) return "confirmed";
+  return "waiting";
 }
 
 export default function AdminApp() {
   const [pin, setPin] = useState<string | null>(null);
   const [pinInput, setPinInput] = useState("");
-  const [loginError, setLoginError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
-  const [tab, setTab] = useState<Tab>("orders");
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [products, setProducts] = useState<Product[]>([]);
-  const [mode, setMode] = useState<"upstash" | "temporary" | null>(null);
-  const [filter, setFilter] = useState<Filter>("all");
+  const [loginError, setLoginError] = useState<string | null>(null);
+
+  const [tab, setTab] = useState<Tab>("pickup");
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [prodSearch, setProdSearch] = useState("");
+  const [data, setData] = useState<AdminData | null>(null);
 
-  const [newName, setNewName] = useState("");
-  const [newPrice, setNewPrice] = useState("");
-  const [newCategory, setNewCategory] = useState<ProductCategory>("식품");
-  const [newKind, setNewKind] = useState<ProductKind>("reserve");
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState("");
+  const [pasteMode, setPasteMode] = useState<"replace" | "append">("replace");
+  const [preview, setPreview] = useState<ParseResult | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [importMessage, setImportMessage] = useState<string | null>(null);
+
+  const [busyItem, setBusyItem] = useState<string | null>(null);
+  const [sendNotes, setSendNotes] = useState<Record<string, string>>({});
+
+  const [customers, setCustomers] = useState<CustomerRow[]>([]);
+  const [customerStats, setCustomerStats] = useState({ total: 0, subscribed: 0 });
+  const [contactSearch, setContactSearch] = useState("");
+  const [csvBusy, setCsvBusy] = useState(false);
+
+  const [openItemId, setOpenItemId] = useState<string | null>(null);
 
   const load = useCallback(async (currentPin: string) => {
     setLoading(true);
     try {
-      const [ordersRes, productsRes] = await Promise.all([
-        fetch("/api/orders", { headers: { "x-admin-pin": currentPin }, cache: "no-store" }),
-        fetch("/api/products", { cache: "no-store" }),
+      const [ordersRes, customersRes] = await Promise.all([
+        fetch("/api/admin/orders", { headers: { "x-admin-pin": currentPin }, cache: "no-store" }),
+        fetch("/api/admin/customers", { headers: { "x-admin-pin": currentPin }, cache: "no-store" }),
       ]);
-      if (ordersRes.status === 401) {
-        setPin(null);
+      if (ordersRes.status === 401 || customersRes.status === 401) {
         sessionStorage.removeItem(PIN_KEY);
+        setPin(null);
         setLoginError("로그인이 풀렸어요. PIN을 다시 넣어 주세요.");
         return;
       }
-      const ordersData = (await ordersRes.json()) as { orders?: Order[]; mode?: "upstash" | "temporary" };
-      const productsData = (await productsRes.json()) as { products?: Product[]; mode?: "upstash" | "temporary" };
-      if (ordersData.orders) setOrders(ordersData.orders);
-      if (productsData.products) setProducts(productsData.products);
-      setMode(ordersData.mode ?? productsData.mode ?? null);
+      const ordersData = (await ordersRes.json()) as AdminData;
+      const customersData = (await customersRes.json()) as {
+        customers?: CustomerRow[];
+        stats?: { total: number; subscribed: number };
+      };
+      setData(ordersData);
+      setCustomers(customersData.customers ?? []);
+      setCustomerStats(customersData.stats ?? { total: 0, subscribed: 0 });
     } catch {
       setToast("불러오지 못했어요. 연결을 확인해 주세요.");
     } finally {
@@ -89,13 +107,13 @@ export default function AdminApp() {
 
   useEffect(() => {
     if (!pin) return;
-    const timer = setInterval(() => void load(pin), 20000);
+    const timer = setInterval(() => void load(pin), 30000);
     return () => clearInterval(timer);
   }, [pin, load]);
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 1800);
+    const timer = setTimeout(() => setToast(null), 2600);
     return () => clearTimeout(timer);
   }, [toast]);
 
@@ -115,6 +133,7 @@ export default function AdminApp() {
       sessionStorage.setItem(PIN_KEY, pinInput);
       setPin(pinInput);
       setPinInput("");
+      setToast("사장님 화면에 들어왔어요");
       void load(pinInput);
     } catch {
       setLoginError("연결이 안 돼요. 잠시 후 다시 시도해 주세요.");
@@ -123,110 +142,214 @@ export default function AdminApp() {
     }
   }
 
-  async function patchOrder(id: string, status: OrderStatus) {
+  const reservationsByItem = useMemo(() => {
+    const map = new Map<string, Reservation[]>();
+    for (const reservation of data?.reservations ?? []) {
+      const list = map.get(reservation.itemId) ?? [];
+      list.push(reservation);
+      map.set(reservation.itemId, list);
+    }
+    return map;
+  }, [data]);
+
+  const orderedItems = useMemo(() => {
+    const items = [...(data?.items ?? [])];
+    items.sort((a, b) => {
+      const aReady = Boolean(a.readyAt);
+      const bReady = Boolean(b.readyAt);
+      if (aReady !== bReady) return aReady ? 1 : -1;
+      return a.name.localeCompare(b.name, "ko");
+    });
+    return items;
+  }, [data]);
+
+  function runPreview() {
+    const parsed = parseOrdersText(pasteText);
+    setPreview(parsed);
+    setImportMessage(null);
+  }
+
+  async function submitImport() {
+    if (!pin || !preview || !preview.items.length) return;
+    setImporting(true);
+    setImportMessage(null);
+    try {
+      const res = await fetch("/api/admin/orders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-admin-pin": pin },
+        body: JSON.stringify({ mode: pasteMode, items: preview.items }),
+      });
+      const result = (await res.json()) as {
+        error?: string;
+        createdItems?: number;
+        updatedItems?: number;
+        createdReservations?: number;
+        updatedReservations?: number;
+      };
+      if (!res.ok) {
+        setImportMessage(result.error ?? "등록하지 못했어요.");
+        return;
+      }
+      setImportMessage(
+        `반영 완료 · 품목 ${result.createdItems ?? 0}개 새로, ${result.updatedItems ?? 0}개 갱신 · 예약 ${
+          (result.createdReservations ?? 0) + (result.updatedReservations ?? 0)
+        }건`,
+      );
+      setToast("주문표를 반영했어요");
+      setPasteOpen(false);
+      setPasteText("");
+      setPreview(null);
+      void load(pin);
+    } catch {
+      setImportMessage("연결을 확인하고 다시 시도해 주세요.");
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function patchReservation(reservationId: string, status: PickupStatus) {
     if (!pin) return;
-    const res = await fetch("/api/orders", {
+    const res = await fetch("/api/admin/orders", {
       method: "PATCH",
       headers: { "Content-Type": "application/json", "x-admin-pin": pin },
-      body: JSON.stringify({ id, status }),
+      body: JSON.stringify({ reservationId, status }),
     });
     if (!res.ok) {
       setToast("바꾸지 못했어요. 새로고침 해 주세요.");
       return;
     }
-    const data = (await res.json()) as { order?: Order };
-    setOrders((prev) => prev.map((order) => (order.id === id && data.order ? data.order : order)));
-    setToast(`${STATUS_LABEL[status]}로 바꿨어요`);
+    const result = (await res.json()) as { reservation?: Reservation };
+    setData((prev) =>
+      prev && result.reservation
+        ? {
+            ...prev,
+            reservations: prev.reservations.map((entry) =>
+              entry.id === reservationId ? (result.reservation as Reservation) : entry,
+            ),
+          }
+        : prev,
+    );
   }
 
-  async function patchProduct(id: string, patch: Partial<Product>) {
+  async function deleteReservation(reservationId: string) {
     if (!pin) return;
-    const res = await fetch("/api/products", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", "x-admin-pin": pin },
-      body: JSON.stringify({ id, ...patch }),
-    });
-    if (!res.ok) {
-      setToast("바꾸지 못했어요.");
-      return;
-    }
-    const data = (await res.json()) as { product?: Product };
-    if (data.product) setProducts((prev) => prev.map((p) => (p.id === id ? data.product! : p)));
-  }
-
-  async function addProduct() {
-    if (!pin) return;
-    if (!newName.trim() || !newPrice.trim()) {
-      setToast("이름과 가격을 적어 주세요.");
-      return;
-    }
-    const res = await fetch("/api/products", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-admin-pin": pin },
-      body: JSON.stringify({ name: newName, price: Number(newPrice), category: newCategory, kind: newKind }),
-    });
-    if (!res.ok) {
-      setToast("상품을 담지 못했어요.");
-      return;
-    }
-    const data = (await res.json()) as { product?: Product };
-    if (data.product) setProducts((prev) => [data.product!, ...prev]);
-    setNewName("");
-    setNewPrice("");
-    setToast("상품을 올렸어요");
-  }
-
-  async function removeProduct(product: Product) {
-    if (!pin) return;
-    if (!window.confirm(`'${product.name}'을(를) 목록에서 뺄까요?`)) return;
-    const res = await fetch(`/api/products?id=${encodeURIComponent(product.id)}`, {
+    if (!window.confirm("이 예약을 지울까요?")) return;
+    const res = await fetch(`/api/admin/orders?reservationId=${encodeURIComponent(reservationId)}`, {
       method: "DELETE",
       headers: { "x-admin-pin": pin },
     });
     if (!res.ok) {
-      setToast("빼지 못했어요.");
+      setToast("지우지 못했어요.");
       return;
     }
-    setProducts((prev) => prev.filter((p) => p.id !== product.id));
-    setToast("목록에서 뺐어요");
+    setData((prev) =>
+      prev ? { ...prev, reservations: prev.reservations.filter((entry) => entry.id !== reservationId) } : prev,
+    );
+    setToast("예약을 지웠어요");
   }
 
-  const filtered = useMemo(
-    () => (filter === "all" ? orders : orders.filter((order) => order.status === filter)),
-    [orders, filter],
-  );
-
-  const stats = useMemo(() => {
-    const today = dayKey(new Date());
-    const todayOrders = orders.filter((order) => dayKey(order.createdAt) === today && order.status !== "canceled");
-    const sales = todayOrders.reduce((sum, order) => sum + order.total, 0);
-    const counts: Record<OrderStatus, number> = { received: 0, ready: 0, done: 0, canceled: 0 };
-    for (const order of orders) counts[order.status] += 1;
-
-    const itemMap = new Map<string, { name: string; qty: number; amount: number }>();
-    for (const order of todayOrders) {
-      for (const item of order.items) {
-        const prev = itemMap.get(item.productId) ?? { name: item.name, qty: 0, amount: 0 };
-        prev.qty += item.qty;
-        prev.amount += item.price * item.qty;
-        itemMap.set(item.productId, prev);
-      }
+  async function deleteItem(item: PickupItem) {
+    if (!pin) return;
+    if (!window.confirm(`'${item.name}' 품목과 예약을 모두 지울까요?`)) return;
+    const res = await fetch(`/api/admin/orders?itemId=${encodeURIComponent(item.id)}`, {
+      method: "DELETE",
+      headers: { "x-admin-pin": pin },
+    });
+    if (!res.ok) {
+      setToast("지우지 못했어요.");
+      return;
     }
-    const top = [...itemMap.values()].sort((a, b) => b.qty - a.qty).slice(0, 5);
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            items: prev.items.filter((entry) => entry.id !== item.id),
+            reservations: prev.reservations.filter((entry) => entry.itemId !== item.id),
+          }
+        : prev,
+    );
+    setOpenItemId(null);
+    setToast("품목을 지웠어요");
+  }
 
-    return {
-      todayCount: todayOrders.length,
-      sales,
-      avg: todayOrders.length ? Math.round(sales / todayOrders.length) : 0,
-      counts,
-      top,
-    };
-  }, [orders]);
+  async function notifyItem(item: PickupItem) {
+    if (!pin) return;
+    setBusyItem(item.id);
+    try {
+      const res = await fetch("/api/admin/push/notify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-admin-pin": pin },
+        body: JSON.stringify({ itemId: item.id }),
+      });
+      const result = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        sent?: number;
+        noSub?: number;
+        expired?: number;
+        failed?: number;
+        targetCustomers?: number;
+        message?: string;
+      };
+      if (!res.ok || !result.ok) {
+        setSendNotes((prev) => ({ ...prev, [item.id]: result.error ?? "알림을 보내지 못했어요." }));
+        return;
+      }
+      setSendNotes((prev) => ({ ...prev, [item.id]: result.message ?? "알림을 보냈어요" }));
+      setToast(result.message ?? "알림을 보냈어요");
+      void load(pin);
+    } catch {
+      setSendNotes((prev) => ({ ...prev, [item.id]: "연결을 확인해 주세요." }));
+    } finally {
+      setBusyItem(null);
+    }
+  }
 
-  const productList = useMemo(() => {
-    const q = prodSearch.trim();
-    return products.filter((p) => (q ? p.name.includes(q) : true));
-  }, [products, prodSearch]);
+  async function testPush(phone4: string) {
+    if (!pin) return;
+    const res = await fetch("/api/admin/push/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-admin-pin": pin },
+      body: JSON.stringify({ phone4 }),
+    });
+    const result = (await res.json()) as { ok?: boolean; error?: string; sent?: number };
+    setToast(res.ok ? `테스트 알림 ${result.sent ?? 0}건 보냈어요` : (result.error ?? "보내지 못했어요"));
+  }
+
+  async function downloadCsv() {
+    if (!pin) return;
+    setCsvBusy(true);
+    try {
+      const res = await fetch("/api/admin/customers?format=csv", {
+        headers: { "x-admin-pin": pin },
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        setToast("내려받지 못했어요.");
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `단골연락처-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setToast("CSV로 내려받았어요");
+    } catch {
+      setToast("내려받지 못했어요.");
+    } finally {
+      setCsvBusy(false);
+    }
+  }
+
+  const filteredCustomers = useMemo(() => {
+    const query = contactSearch.replace(/\D/g, "");
+    if (!query) return customers;
+    return customers.filter((customer) => customer.phone.replace(/\D/g, "").includes(query));
+  }, [customers, contactSearch]);
 
   if (!pin) {
     return (
@@ -234,9 +357,9 @@ export default function AdminApp() {
         <div className="login-wrap">
           <h1>사장님 로그인</h1>
           <p>
-            주문 관리 화면이에요. PIN을 넣어 주세요.
+            픽업 주문·알림 관리 화면이에요. PIN을 넣어 주세요.
             <br />
-            처음 설정은 <b>1234</b>이고, Vercel 환경변수 <b>ADMIN_PIN</b>으로 바꿀 수 있어요.
+            처음 설정은 <b>1234</b>, 배포할 때 환경변수 <b>ADMIN_PIN</b>으로 바꿀 수 있어요.
           </p>
           <input
             className="pin-input"
@@ -253,8 +376,8 @@ export default function AdminApp() {
           <button className="primary" onClick={login} disabled={checking}>
             {checking ? "확인 중…" : "들어가기"}
           </button>
-          <a className="toplink" href="/" style={{ marginTop: 14, display: "inline-block" }}>
-            ← 손님 주문 화면으로
+          <a className="toplink" href="/" style={{ marginTop: 14 }}>
+            ← 손님 화면으로
           </a>
         </div>
       </div>
@@ -265,7 +388,7 @@ export default function AdminApp() {
     <div className="admin-shell">
       <header className="admin-top">
         <div className="row">
-          <h1>사장님 주문 관리</h1>
+          <h1>픽업 알림 · 주문 관리</h1>
           <button
             className="who"
             onClick={() => {
@@ -277,276 +400,322 @@ export default function AdminApp() {
           </button>
         </div>
         <div className="admin-tabs">
-          <button className="admin-tab" data-active={tab === "orders"} onClick={() => setTab("orders")}>
-            주문 현황 {stats.counts.received > 0 ? stats.counts.received : ""}
+          <button className="admin-tab" data-active={tab === "pickup"} onClick={() => setTab("pickup")}>
+            픽업 주문
           </button>
-          <button className="admin-tab" data-active={tab === "products"} onClick={() => setTab("products")}>
-            상품 관리
+          <button className="admin-tab" data-active={tab === "contacts"} onClick={() => setTab("contacts")}>
+            단골 연락처
           </button>
-          <button className="admin-tab" data-active={tab === "sales"} onClick={() => setTab("sales")}>
-            매출 요약
+          <button className="admin-tab" data-active={tab === "log"} onClick={() => setTab("log")}>
+            알림 기록
           </button>
         </div>
       </header>
 
-      <div className={`mode-note ${mode === "upstash" ? "live" : ""}`}>
-        {mode === "upstash" ? (
-          <span>실시간 저장 중 — 주문과 상품이 서버(Upstash)에 안전하게 쌓입니다.</span>
+      <div className={`mode-note ${data?.mode === "upstash" ? "live" : ""}`}>
+        {data?.mode === "upstash" ? (
+          <span>실시간 저장 중 — 번호·예약이 서버(Upstash)에 안전하게 쌓입니다.</span>
         ) : (
           <span>
-            체험 모드예요. 지금은 서버 임시 공간에 저장돼서 앱이 다시 뜨면 주문이 사라질 수 있어요. 실제 운영 전에
+            체험 모드예요. 지금은 서버 임시 공간에 저장돼서 앱이 다시 뜨면 사라질 수 있어요. 실제 운영 전에
             README의 ‘Upstash 연결(3분)’을 따라 해 주세요.
           </span>
         )}
       </div>
 
-      {tab === "orders" ? (
+      {tab === "pickup" ? (
         <>
           <div className="stat-row">
             <div className="stat">
-              <b>{stats.counts.received}</b>
-              <span>새 주문</span>
+              <b>{data?.stats.items ?? 0}</b>
+              <span>품목</span>
             </div>
             <div className="stat">
-              <b>{stats.counts.ready}</b>
-              <span>준비완료</span>
+              <b>{data?.stats.reservations ?? 0}</b>
+              <span>예약</span>
             </div>
             <div className="stat">
-              <b>{stats.counts.done}</b>
-              <span>픽업완료</span>
+              <b>{data?.stats.ready ?? 0}</b>
+              <span>픽업가능</span>
+            </div>
+            <div className="stat">
+              <b>
+                {data?.stats.subscribedCustomers ?? 0}
+                <small>/{data?.stats.customers ?? 0}</small>
+              </b>
+              <span>알림 켠 손님</span>
             </div>
           </div>
 
-          <div className="filters">
-            {(["all", "received", "ready", "done", "canceled"] as Filter[]).map((value) => (
-              <button
-                key={value}
-                className="tab"
-                data-active={filter === value}
-                onClick={() => setFilter(value)}
-              >
-                {value === "all" ? "전체" : STATUS_LABEL[value]}
-              </button>
-            ))}
-            <button className="tab" onClick={() => void load(pin)}>
-              {loading ? "…" : "새로고침"}
+          <div className="panel">
+            <button className="panel-toggle" onClick={() => setPasteOpen((prev) => !prev)}>
+              <span>📋 카톡 주문표 붙여넣어 등록</span>
+              <span>{pasteOpen ? "접기" : "열기"}</span>
             </button>
+
+            {pasteOpen ? (
+              <div className="paste-body">
+                <p className="hint">
+                  카톡방 주문표나 사부작이 정리해 준 표를 그대로 복사해 붙여넣으세요.
+                  <br />
+                  <b>- **효성어묵 (12/9) · 확정** 0112(10) · 4871(5)</b> 같은 줄도, JSON도 읽어요.
+                </p>
+                <textarea
+                  className="paste-box"
+                  value={pasteText}
+                  onChange={(event) => {
+                    setPasteText(event.target.value);
+                    setPreview(null);
+                  }}
+                  placeholder={"- **효성어묵 (12/9) · 확정 (66개)** 0112(10) · 4871(5) · 9396(2)\n- **효성어묵 (12/9) · 대기 (23개)** 6815(2) · 4841(6)"}
+                  rows={8}
+                />
+
+                <div className="picker" style={{ marginTop: 10 }}>
+                  <button data-active={pasteMode === "replace"} onClick={() => setPasteMode("replace")}>
+                    주문표대로 맞추기
+                  </button>
+                  <button data-active={pasteMode === "append"} onClick={() => setPasteMode("append")}>
+                    새 주문만 더하기
+                  </button>
+                </div>
+                <p className="hint">
+                  {pasteMode === "replace"
+                    ? "같은 품목의 예약 수량을 이 표에 맞게 고칩니다. 이미 픽업 완료한 건은 그대로 둡니다."
+                    : "이미 있는 예약은 그대로 두고, 표에 있는 뒷번호를 새로 더합니다."}
+                </p>
+
+                <div className="row-buttons">
+                  <button className="mini ghost" onClick={runPreview} disabled={!pasteText.trim()}>
+                    미리보기
+                  </button>
+                  <button
+                    className="mini"
+                    onClick={() => void submitImport()}
+                    disabled={importing || !preview || !preview.items.length}
+                  >
+                    {importing ? "등록 중…" : "이 주문표 등록"}
+                  </button>
+                </div>
+
+                {preview ? (
+                  <div className="preview">
+                    <b>{describeParse(preview)}</b>
+                    {preview.warnings.length ? (
+                      <ul className="warn-list">
+                        {preview.warnings.slice(0, 6).map((warning, index) => (
+                          <li key={index}>{warning}</li>
+                        ))}
+                        {preview.warnings.length > 6 ? <li>… 외 {preview.warnings.length - 6}줄</li> : null}
+                      </ul>
+                    ) : null}
+                    <div className="preview-items">
+                      {preview.items.map((item) => (
+                        <div className="preview-item" key={`${item.name}-${item.arrivalDate}`}>
+                          <span className="n">{item.name}</span>
+                          <span className="d">
+                            {item.arrivalDate ? `${prettyArrival(item.arrivalDate)} 입고 · ` : ""}
+                            {item.lines.length}건
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {importMessage ? <p className="hint">{importMessage}</p> : null}
+              </div>
+            ) : null}
           </div>
 
-          {filtered.length === 0 ? (
+          {orderedItems.length === 0 ? (
             <div className="empty">
-              <span className="big">🧾</span>
-              아직 주문이 없어요.
+              <span className="big">🧺</span>
+              아직 등록된 품목이 없어요.
               <br />
-              손님이 주문하면 여기에 바로 뜹니다.
+              위에서 카톡 주문표를 붙여넣어 주세요.
             </div>
           ) : (
-            filtered.map((order) => (
-              <article className="order" key={order.id} data-status={order.status}>
-                <div className="order-head">
-                  <span className="no">{order.number}</span>
-                  <span className="name">{order.name}</span>
-                  <span className={`pill ${order.status}`}>{STATUS_LABEL[order.status]}</span>
-                  <span className="time">{timeAgo(order.createdAt)}</span>
-                </div>
-                <div className="order-items">
-                  {order.items.map((item) => (
-                    <div key={item.productId}>
-                      {item.name} <span className="q">× {item.qty}</span>
+            orderedItems.map((item) => {
+              const lines = reservationsByItem.get(item.id) ?? [];
+              const active = lines.filter((line) => line.status !== "picked");
+              const picked = lines.filter((line) => line.status === "picked");
+              const status = itemStatus(item, lines);
+              const totalQty = active.reduce((sum, line) => sum + line.qty, 0);
+              const subscribed = active.filter((line) => (data?.pushByPhone4[line.phone4] ?? 0) > 0).length;
+              const isOpen = openItemId === item.id;
+              const sortedLines = [...lines].sort((a, b) => {
+                if (a.status === "picked" && b.status !== "picked") return 1;
+                if (b.status === "picked" && a.status !== "picked") return -1;
+                return a.phone4.localeCompare(b.phone4);
+              });
+
+              return (
+                <article className="item-card" key={item.id} data-status={status}>
+                  <div className="item-head">
+                    <div className="item-title">
+                      <b>{item.name}</b>
+                      <span className={`badge ${status}`}>{STATUS_LABEL[status]}</span>
                     </div>
-                  ))}
-                </div>
-                <div className="order-meta">
-                  <span>
-                    픽업 <b>{order.pickupAt}</b>
-                  </span>
-                  <span>
-                    연락처 <b>끝 {order.phone4}</b>
-                  </span>
-                  <span>
-                    합계 <b>{formatPrice(order.total)}</b>
-                  </span>
-                  <span>접수 {timeOf(order.createdAt)}</span>
-                </div>
-                {order.memo ? (
-                  <div className="order-meta">
+                    <button className="item-more" onClick={() => setOpenItemId(isOpen ? null : item.id)}>
+                      {isOpen ? "접기" : "자세히"}
+                    </button>
+                  </div>
+
+                  <div className="item-meta">
+                    {item.arrivalDate ? <span>입고 {prettyArrival(item.arrivalDate)}</span> : <span>입고일 미정</span>}
+                    {item.price ? <span>{formatPrice(item.price)}</span> : null}
                     <span>
-                      요청 <b>{order.memo}</b>
+                      예약 {active.length}명 · {totalQty}개
                     </span>
+                    {picked.length ? <span>픽업완료 {picked.length}</span> : null}
+                    {subscribed ? <span className="push-on">🔔 알림 {subscribed}명</span> : null}
                   </div>
-                ) : null}
-                {order.status !== "done" && order.status !== "canceled" ? (
-                  <div className="order-actions">
-                    <button className="mini" onClick={() => void patchOrder(order.id, NEXT_STATUS[order.status] as OrderStatus)}>
-                      {NEXT_LABEL[order.status]}
-                    </button>
-                    <button className="mini ghost" onClick={() => void patchOrder(order.id, "canceled")}>
-                      취소
-                    </button>
-                  </div>
-                ) : null}
-              </article>
-            ))
+
+                  {isOpen ? (
+                    <div className="lines">
+                      {sortedLines.length === 0 ? <p className="hint">예약이 없어요.</p> : null}
+                      {sortedLines.map((line) => (
+                        <div className="line" key={line.id} data-picked={line.status === "picked"}>
+                          <span className="p4">{line.phone4}</span>
+                          <span className="qty">{line.qty}개</span>
+                          <span className={`pill ${line.status}`}>{STATUS_LABEL[line.status]}</span>
+                          {line.status === "picked" ? (
+                            <button className="tiny" onClick={() => void patchReservation(line.id, "ready")}>
+                              되돌리기
+                            </button>
+                          ) : (
+                            <button className="tiny ok" onClick={() => void patchReservation(line.id, "picked")}>
+                              픽업 완료
+                            </button>
+                          )}
+                          <button
+                            className="tiny ghost"
+                            onClick={() => void deleteReservation(line.id)}
+                            aria-label="예약 지우기"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      ))}
+                      <button className="item-delete" onClick={() => void deleteItem(item)}>
+                        이 품목 지우기
+                      </button>
+                    </div>
+                  ) : null}
+
+                  <button
+                    className={`notify-btn ${item.readyAt ? "again" : ""}`}
+                    onClick={() => void notifyItem(item)}
+                    disabled={busyItem === item.id}
+                  >
+                    {busyItem === item.id
+                      ? "보내는 중…"
+                      : item.readyAt
+                        ? "🔔 알림 다시 보내기"
+                        : "✅ 입고 완료 · 무료 알림 보내기"}
+                  </button>
+
+                  {sendNotes[item.id] ? <p className="send-note">{sendNotes[item.id]}</p> : null}
+                  {item.readyAt && !sendNotes[item.id] ? (
+                    <p className="send-note muted">입고 알림 보냄 · {shortDateTime(item.readyAt)}</p>
+                  ) : null}
+                </article>
+              );
+            })
           )}
         </>
       ) : null}
 
-      {tab === "products" ? (
+      {tab === "contacts" ? (
         <>
-          <div className="panel">
-            <h3>새 상품·공구 올리기</h3>
-            <div className="field">
-              <label htmlFor="new-name">상품 이름</label>
-              <input
-                id="new-name"
-                value={newName}
-                onChange={(event) => setNewName(event.target.value)}
-                placeholder="예) 하남 묵은지 김치찜"
-              />
+          <div className="stat-row two">
+            <div className="stat">
+              <b>{customerStats.total}</b>
+              <span>등록된 단골</span>
             </div>
-            <div className="field-row">
-              <div className="field">
-                <label htmlFor="new-price">판매가(원)</label>
-                <input
-                  id="new-price"
-                  value={newPrice}
-                  onChange={(event) => setNewPrice(event.target.value.replace(/\D/g, ""))}
-                  placeholder="5900"
-                  inputMode="numeric"
-                />
-              </div>
-              <div className="field">
-                <label>분류</label>
-                <div className="picker">
-                  {CATEGORIES.map((category) => (
-                    <button
-                      key={category}
-                      data-active={newCategory === category}
-                      onClick={() => setNewCategory(category)}
-                    >
-                      {CATEGORY_LABEL[category]}
-                    </button>
-                  ))}
-                </div>
-              </div>
+            <div className="stat">
+              <b>{customerStats.subscribed}</b>
+              <span>알림 켠 손님</span>
             </div>
-            <div className="field">
-              <label>어떤 상품인가요?</label>
-              <div className="picker">
-                <button data-active={newKind === "pickup"} onClick={() => setNewKind("pickup")}>
-                  오늘 바로 픽업
-                </button>
-                <button data-active={newKind === "reserve"} onClick={() => setNewKind("reserve")}>
-                  예약 공구
-                </button>
-              </div>
-            </div>
-            <button className="primary" onClick={addProduct}>
-              상품 올리기
-            </button>
           </div>
 
           <div className="panel">
-            <h3>상품 {products.length}개</h3>
-            <div className="search" style={{ height: 40 }}>
+            <div className="search" style={{ height: 42 }}>
               <span aria-hidden>🔍</span>
               <input
-                value={prodSearch}
-                onChange={(event) => setProdSearch(event.target.value)}
-                placeholder="상품 찾기"
-                aria-label="상품 찾기"
+                value={contactSearch}
+                onChange={(event) => setContactSearch(event.target.value)}
+                placeholder="번호·뒷자리로 찾기"
+                aria-label="연락처 찾기"
+                inputMode="numeric"
               />
             </div>
-            <div style={{ marginTop: 8 }}>
-              {productList.map((product) => (
-                <div className="manage-item" key={product.id}>
-                  <div className="n">
-                    {product.name}
-                    <div className="p">{formatPrice(product.price)}</div>
-                  </div>
-                  <button
-                    className="toggle ok"
-                    data-on={product.kind === "pickup"}
-                    onClick={() =>
-                      void patchProduct(product.id, { kind: product.kind === "pickup" ? "reserve" : "pickup" })
-                    }
-                  >
-                    {product.kind === "pickup" ? "바로 픽업" : "예약"}
-                  </button>
-                  <button
-                    className="toggle"
-                    data-on={product.soldOut}
-                    onClick={() => void patchProduct(product.id, { soldOut: !product.soldOut })}
-                  >
-                    {product.soldOut ? "품절" : "판매중"}
-                  </button>
-                  <button className="toggle" onClick={() => void removeProduct(product)} aria-label="목록에서 빼기">
-                    ✕
-                  </button>
-                </div>
-              ))}
+            <div className="row-buttons" style={{ marginTop: 10 }}>
+              <button className="mini ghost" onClick={() => void downloadCsv()} disabled={csvBusy}>
+                {csvBusy ? "만드는 중…" : "CSV로 내려받기"}
+              </button>
+              <button className="mini ghost" onClick={() => pin && void load(pin)}>
+                새로고침
+              </button>
             </div>
-          </div>
-        </>
-      ) : null}
 
-      {tab === "sales" ? (
-        <>
-          <div className="stat-row">
-            <div className="stat">
-              <b>{stats.todayCount}</b>
-              <span>오늘 주문</span>
-            </div>
-            <div className="stat">
-              <b>{stats.sales.toLocaleString("ko-KR")}</b>
-              <span>오늘 주문 금액(원)</span>
-            </div>
-            <div className="stat">
-              <b>{stats.avg.toLocaleString("ko-KR")}</b>
-              <span>주문당 평균(원)</span>
-            </div>
-          </div>
-
-          <div className="panel">
-            <h3>오늘 많이 담긴 상품</h3>
-            {stats.top.length === 0 ? (
-              <p className="hint">아직 오늘 주문이 없어요.</p>
+            {filteredCustomers.length === 0 ? (
+              <p className="hint">아직 등록한 손님이 없어요. 손님이 손님 화면에서 번호를 등록하면 여기에 쌓입니다.</p>
             ) : (
-              stats.top.map((item, index) => (
-                <div className="manage-item" key={item.name}>
-                  <div className="n">
-                    {index + 1}. {item.name}
-                    <div className="p">{formatPrice(item.amount)}</div>
+              <div className="contact-list">
+                {filteredCustomers.map((customer) => (
+                  <div className="contact" key={customer.id}>
+                    <div className="c-main">
+                      <b>{customer.phone}</b>
+                      <span className="c-sub">
+                        등록 {shortDate(customer.createdAt)} · {timeAgo(customer.createdAt)}
+                      </span>
+                    </div>
+                    {customer.pushDevices > 0 ? (
+                      <button className="tiny" onClick={() => void testPush(customer.phone4)}>
+                        🔔 테스트
+                      </button>
+                    ) : (
+                      <span className="pill waiting">미구독</span>
+                    )}
                   </div>
-                  <span className="pill done">{item.qty}개</span>
-                </div>
-              ))
+                ))}
+              </div>
             )}
-          </div>
-
-          <div className="panel">
-            <h3>상태별 주문</h3>
-            <div className="order-meta">
-              <span>
-                접수 <b>{stats.counts.received}</b>
-              </span>
-              <span>
-                준비완료 <b>{stats.counts.ready}</b>
-              </span>
-              <span>
-                픽업완료 <b>{stats.counts.done}</b>
-              </span>
-              <span>
-                취소 <b>{stats.counts.canceled}</b>
-              </span>
-            </div>
             <p className="hint">
-              이 금액은 이 주문앱으로 들어온 주문만 계산한 거예요. 매장 포스 매출과는 따로 봐 주세요.
+              번호는 입고·픽업 알림에만 쓰고, 다른 곳에 넘기지 마세요. 알림 키는{" "}
+              {data?.vapid === "env" ? "환경변수 키" : "자동 생성 키"}를 쓰고 있어요.
             </p>
           </div>
         </>
       ) : null}
 
+      {tab === "log" ? (
+        <div className="panel">
+          <h3>최근 알림 발송</h3>
+          {data?.pushLogs.length ? (
+            data.pushLogs.map((log) => (
+              <div className="log-row" key={log.id}>
+                <div>
+                  <b>{log.itemName}</b>
+                  <span className="c-sub">{shortDateTime(log.at)}</span>
+                </div>
+                <span className="log-nums">
+                  받음 {log.sent} · 알림꺼짐 {log.noSub}
+                  {log.unregistered ? ` · 번호 미등록 ${log.unregistered}` : ""}
+                  {log.expired ? ` · 만료 ${log.expired}` : ""}
+                  {log.failed ? ` · 실패 ${log.failed}` : ""}
+                </span>
+              </div>
+            ))
+          ) : (
+            <p className="hint">아직 보낸 알림이 없어요.</p>
+          )}
+        </div>
+      ) : null}
+
+      {loading ? <div className="loading-dot">불러오는 중…</div> : null}
       {toast ? <div className="toast">{toast}</div> : null}
     </div>
   );

@@ -1,9 +1,7 @@
-import OrderApp from "@/components/OrderApp";
-import { listProducts } from "@/lib/store";
+import CustomerApp from "@/components/CustomerApp";
 
 export const dynamic = "force-dynamic";
 
-export default async function HomePage() {
-  const products = await listProducts();
-  return <OrderApp initialProducts={products} />;
+export default function HomePage() {
+  return <CustomerApp />;
 }

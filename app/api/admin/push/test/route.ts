@@ -1,0 +1,63 @@
+import { isAdmin, unauthorized } from "@/lib/auth";
+import { STORE } from "@/lib/catalog";
+import { sendToSubscription } from "@/lib/push";
+import { getState, saveState } from "@/lib/store";
+
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+function noStore(data: unknown, status = 200): Response {
+  return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+/** 사장님이 알림이 제대로 오는지 확인하는 테스트 발송 (뒷 4자리 손님에게) */
+export async function POST(request: Request) {
+  if (!isAdmin(request)) return unauthorized();
+
+  let body: { phone4?: string };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return noStore({ error: "요청을 읽지 못했어요." }, 400);
+  }
+
+  const phone4 = String(body.phone4 ?? "").replace(/\D/g, "").slice(-4);
+  if (phone4.length !== 4) return noStore({ error: "뒷 4자리를 확인해 주세요." }, 400);
+
+  const state = await getState();
+  const customers = state.customers.filter((customer) => customer.phone4 === phone4);
+  if (!customers.length) return noStore({ error: "그 뒷번호로 등록된 손님이 없어요." }, 404);
+
+  let sent = 0;
+  let failed = 0;
+  const expiredEndpoints = new Set<string>();
+
+  for (const customer of customers) {
+    for (const subscription of customer.pushSubscriptions ?? []) {
+      const result = await sendToSubscription(subscription, {
+        title: `🔔 ${STORE.name} 알림 테스트`,
+        body: "알림이 잘 도착해요! 입고되면 이렇게 알려 드릴게요.",
+        url: "/",
+        tag: "hoam-test",
+        icon: "/icon-192.png",
+      });
+      if (result.ok) sent += 1;
+      else if (result.expired) expiredEndpoints.add(subscription.endpoint);
+      else failed += 1;
+    }
+  }
+
+  if (expiredEndpoints.size) {
+    for (const customer of state.customers) {
+      customer.pushSubscriptions = (customer.pushSubscriptions ?? []).filter(
+        (subscription) => !expiredEndpoints.has(subscription.endpoint),
+      );
+    }
+    await saveState(state);
+  }
+
+  const devices = customers.reduce((sum, customer) => sum + (customer.pushSubscriptions?.length ?? 0), 0);
+  if (!devices) return noStore({ error: "이 손님은 아직 알림을 켜지 않았어요.", sent, failed, expired: expiredEndpoints.size }, 409);
+
+  return noStore({ ok: true, sent, failed, expired: expiredEndpoints.size, devices });
+}

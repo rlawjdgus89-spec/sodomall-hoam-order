@@ -1,0 +1,416 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  CUSTOMER_STATUS_HINT,
+  CUSTOMER_STATUS_LABEL,
+  STORE,
+  formatPrice,
+  prettyArrival,
+} from "@/lib/catalog";
+import { formatPhoneInput, normalizePhone } from "@/lib/phone";
+import type { PickupStatus } from "@/lib/types";
+
+interface LookupItem {
+  id: string;
+  name: string;
+  price: number;
+  qty: number;
+  amount: number;
+  arrivalDate: string;
+  status: PickupStatus;
+}
+
+interface LookupSummary {
+  total: number;
+  ready: number;
+  upcoming: number;
+  picked: number;
+  readyAmount: number;
+}
+
+const STORAGE_PHONE4 = "hoam.v2.phone4";
+
+type PushState = "idle" | "on" | "denied" | "unsupported" | "error";
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = window.atob(base64);
+  const buffer = new ArrayBuffer(raw.length);
+  const output = new Uint8Array(buffer);
+  for (let i = 0; i < raw.length; i += 1) output[i] = raw.charCodeAt(i);
+  return output;
+}
+
+export default function CustomerApp() {
+  const [phone, setPhone] = useState("");
+  const [consent, setConsent] = useState(false);
+  const [registering, setRegistering] = useState(false);
+  const [registerError, setRegisterError] = useState<string | null>(null);
+  const [registered, setRegistered] = useState<{ phone4: string; maskedPhone: string } | null>(null);
+  const [pushState, setPushState] = useState<PushState>("idle");
+  const [pushBusy, setPushBusy] = useState(false);
+
+  const [lookup4, setLookup4] = useState("");
+  const [lookupBusy, setLookupBusy] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [result, setResult] = useState<{ phone4: string; items: LookupItem[]; summary: LookupSummary } | null>(null);
+  const [remembered, setRemembered] = useState(false);
+
+  const resultRef = useRef<HTMLDivElement | null>(null);
+
+  const runLookup = useCallback(async (phone4: string) => {
+    if (!/^\d{4}$/.test(phone4)) {
+      setLookupError("연락처 뒤 4자리 숫자를 적어 주세요.");
+      return;
+    }
+    setLookupBusy(true);
+    setLookupError(null);
+    try {
+      const res = await fetch("/api/orders/lookup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone4 }),
+      });
+      const data = (await res.json()) as {
+        items?: LookupItem[];
+        summary?: LookupSummary;
+        error?: string;
+      };
+      if (!res.ok || !data.items || !data.summary) {
+        setLookupError(data.error ?? "조회하지 못했어요. 잠시 후 다시 시도해 주세요.");
+        return;
+      }
+      setResult({ phone4, items: data.items, summary: data.summary });
+      requestAnimationFrame(() => {
+        resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    } catch {
+      setLookupError("인터넷 연결을 확인하고 다시 시도해 주세요.");
+    } finally {
+      setLookupBusy(false);
+    }
+  }, []);
+
+  // 다시 방문: 기억해 둔 뒷 4자리로 바로 조회, 알림에서 온 링크(?p=1234)도 처리
+  useEffect(() => {
+    let saved = "";
+    try {
+      saved = localStorage.getItem(STORAGE_PHONE4) ?? "";
+    } catch {
+      /* 무시 */
+    }
+    const fromLink = new URLSearchParams(window.location.search).get("p") ?? "";
+    const phone4 = /^\d{4}$/.test(fromLink) ? fromLink : /^\d{4}$/.test(saved) ? saved : "";
+    if (phone4) {
+      setLookup4(phone4);
+      setRemembered(!fromLink);
+      void runLookup(phone4);
+    }
+  }, [runLookup]);
+
+  async function enablePush(withPhone: string): Promise<void> {
+    if (typeof window === "undefined") return;
+    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+      setPushState("unsupported");
+      return;
+    }
+    setPushBusy(true);
+    try {
+      const registration = await navigator.serviceWorker.register("/sw.js");
+      const permission =
+        Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+      if (permission !== "granted") {
+        setPushState("denied");
+        return;
+      }
+      const keyRes = await fetch("/api/push/public-key", { cache: "no-store" });
+      const keyData = (await keyRes.json()) as { publicKey?: string };
+      if (!keyRes.ok || !keyData.publicKey) {
+        setPushState("error");
+        return;
+      }
+      const existing = await registration.pushManager.getSubscription();
+      const subscription =
+        existing ??
+        (await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(keyData.publicKey) as BufferSource,
+        }));
+
+      const res = await fetch("/api/push/subscribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone: withPhone, subscription: subscription.toJSON() }),
+      });
+      setPushState(res.ok ? "on" : "error");
+    } catch {
+      setPushState("error");
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function register() {
+    setRegisterError(null);
+    const normalized = normalizePhone(phone);
+    if (!normalized) {
+      setRegisterError("휴대폰 번호를 010-0000-0000 형식으로 적어 주세요.");
+      return;
+    }
+    if (!consent) {
+      setRegisterError("개인정보 수집·알림 수신에 동의해 주세요.");
+      return;
+    }
+
+    setRegistering(true);
+    try {
+      const res = await fetch("/api/customers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone: normalized, consent: true }),
+      });
+      const data = (await res.json()) as {
+        phone4?: string;
+        maskedPhone?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.phone4) {
+        setRegisterError(data.error ?? "등록하지 못했어요. 잠시 후 다시 시도해 주세요.");
+        return;
+      }
+
+      setRegistered({ phone4: data.phone4, maskedPhone: data.maskedPhone ?? normalized });
+      setLookup4(data.phone4);
+      try {
+        localStorage.setItem(STORAGE_PHONE4, data.phone4);
+      } catch {
+        /* 무시 */
+      }
+      setRemembered(false);
+      // 번호 등록이 끝났으니 바로 알림을 시도하고, 내 내역도 보여 줍니다.
+      await enablePush(normalized);
+      void runLookup(data.phone4);
+    } catch {
+      setRegisterError("인터넷 연결을 확인하고 다시 시도해 주세요.");
+    } finally {
+      setRegistering(false);
+    }
+  }
+
+  const statusTone: Record<PickupStatus, string> = {
+    ready: "ready",
+    confirmed: "confirmed",
+    waiting: "waiting",
+    picked: "picked",
+  };
+
+  return (
+    <div className="shell">
+      <header className="hero">
+        <div className="hero-top">
+          <span className="addr">📍 {STORE.address}</span>
+          <a className="hero-chip admin" href="/admin">
+            사장님 →
+          </a>
+        </div>
+        <h1>{STORE.name}</h1>
+        <p>카톡으로 예약하고 · 입고되면 알림 받고 · 매장에서 픽업</p>
+        <div className="hero-chips">
+          <span className="hero-chip">
+            {STORE.hours} · {STORE.closed}
+          </span>
+        </div>
+      </header>
+
+      <p className="notice">
+        <b>예약은 지금처럼 카톡방 댓글로</b> 하시면 돼요.
+        <br />
+        이 화면에서는 ① 무료 픽업 알림 받기 ② 내 물건 확인 두 가지만 하시면 됩니다.
+      </p>
+
+      <section className="card" id="register">
+        <div className="card-head">
+          <span className="step">1</span>
+          <div>
+            <h2>번호 등록하고 무료 픽업 알림 받기</h2>
+            <p className="lead">처음 한 번만 적어 주세요. 물건이 들어오면 폰으로 무료 알림을 보내 드려요.</p>
+          </div>
+        </div>
+
+        {registered ? (
+          <div className="done-box">
+            <div className="done-badge">✅</div>
+            <b>{registered.maskedPhone} 등록 완료</b>
+            <p className="hint">
+              {pushState === "on"
+                ? "알림을 켰어요! 입고되면 폰으로 알려 드릴게요."
+                : pushState === "denied"
+                  ? "알림이 꺼져 있어요. 폰 설정에서 알림을 허용하거나 아래 버튼을 다시 눌러 주세요."
+                  : pushState === "unsupported"
+                    ? "이 브라우저는 알림을 지원하지 않아요. 번호 등록은 됐으니 뒷 4자리로 내역은 확인하실 수 있어요."
+                    : pushState === "error"
+                      ? "알림을 켜지 못했어요. 아래 버튼을 한 번 더 눌러 주세요."
+                      : "알림을 준비하고 있어요…"}
+            </p>
+            <button className="ghost small" onClick={() => enablePush(normalizePhone(phone) ?? "")} disabled={pushBusy}>
+              {pushBusy ? "켜는 중…" : pushState === "on" ? "알림 다시 확인" : "무료 알림 켜기"}
+            </button>
+            <button
+              className="link-btn"
+              onClick={() => {
+                setRegistered(null);
+                setPushState("idle");
+                setPhone("");
+                setConsent(false);
+              }}
+            >
+              다른 번호로 등록
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="field">
+              <label htmlFor="phone">휴대폰 번호</label>
+              <input
+                id="phone"
+                value={phone}
+                onChange={(event) => setPhone(formatPhoneInput(event.target.value))}
+                placeholder="010-0000-0000"
+                inputMode="numeric"
+                autoComplete="tel"
+              />
+            </div>
+
+            <label className="check" htmlFor="consent">
+              <input
+                id="consent"
+                type="checkbox"
+                checked={consent}
+                onChange={(event) => setConsent(event.target.checked)}
+              />
+              <span>
+                <b>[필수]</b> 개인정보 수집 및 입고·픽업 알림 수신에 동의합니다.
+              </span>
+            </label>
+
+            <details className="policy">
+              <summary>수집하는 정보와 쓰임새 보기</summary>
+              <ul>
+                <li>수집 항목: 휴대폰 번호</li>
+                <li>이용 목적: 입고·픽업 알림 발송, 픽업 확인</li>
+                <li>보유 기간: 등록 해지 또는 삭제 요청 시까지</li>
+                <li>동의를 거부하셔도 픽업은 가능하지만, 무료 알림은 받으실 수 없어요.</li>
+                <li>전체 번호는 매장에서만 보고, 조회 화면에는 뒷 4자리만 표시됩니다.</li>
+              </ul>
+            </details>
+
+            {registerError ? <p className="error">{registerError}</p> : null}
+
+            <button className="primary" onClick={register} disabled={registering}>
+              {registering ? "등록하는 중…" : "등록하고 무료 알림 받기"}
+            </button>
+
+            <p className="hint">
+              📱 아이폰은 <b>공유 → &lsquo;홈 화면에 추가&rsquo;</b> 후 그 아이콘으로 열면 알림이 와요.
+            </p>
+          </>
+        )}
+      </section>
+
+      <section className="card" id="lookup" ref={resultRef}>
+        <div className="card-head">
+          <span className="step">2</span>
+          <div>
+            <h2>내 픽업 확인</h2>
+            <p className="lead">연락처 뒤 4자리만 넣으면 지금 찾아갈 물건이 보여요.</p>
+          </div>
+        </div>
+
+        <div className="lookup-row">
+          <input
+            value={lookup4}
+            onChange={(event) => setLookup4(event.target.value.replace(/\D/g, "").slice(0, 4))}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") void runLookup(lookup4);
+            }}
+            placeholder="0000"
+            inputMode="numeric"
+            maxLength={4}
+            aria-label="연락처 뒤 4자리"
+            className="phone4-input"
+          />
+          <button className="search-btn" onClick={() => void runLookup(lookup4)} disabled={lookupBusy}>
+            {lookupBusy ? "조회 중…" : "조회"}
+          </button>
+        </div>
+
+        {remembered && result ? (
+          <p className="hint">지난번 등록하신 번호로 바로 조회했어요. 다른 번호는 위에 넣어 주세요.</p>
+        ) : null}
+
+        {lookupError ? <p className="error">{lookupError}</p> : null}
+
+        {result ? (
+          <div className="results">
+            <div className={`summary ${result.summary.ready > 0 ? "hot" : ""}`}>
+              {result.summary.ready > 0 ? (
+                <>
+                  <b>지금 픽업 가능 {result.summary.ready}건</b>
+                  <span>{formatPrice(result.summary.readyAmount)}</span>
+                </>
+              ) : result.summary.total === 0 ? (
+                <span>아직 예약된 물건이 없어요.</span>
+              ) : (
+                <>
+                  <b>입고 기다리는 중 {result.summary.upcoming}건</b>
+                  <span>들어오면 알림을 보내 드려요</span>
+                </>
+              )}
+            </div>
+
+            {result.items.length === 0 ? (
+              <div className="empty">
+                <span className="big">🧺</span>
+                이 뒷번호로 예약된 물건이 없어요.
+                <br />
+                카톡방 댓글로 예약하셨다면 잠시 뒤 다시 확인해 주세요.
+              </div>
+            ) : (
+              result.items.map((item) => (
+                <article className="pick" data-status={statusTone[item.status]} key={item.id}>
+                  <div className="pick-top">
+                    <span className="pick-name">{item.name}</span>
+                    <span className={`badge ${statusTone[item.status]}`}>{CUSTOMER_STATUS_LABEL[item.status]}</span>
+                  </div>
+                  <div className="pick-meta">
+                    <span>
+                      {item.qty}개{item.price ? ` · ${formatPrice(item.amount)}` : ""}
+                    </span>
+                    {item.arrivalDate ? <span>입고 예정 {prettyArrival(item.arrivalDate)}</span> : null}
+                  </div>
+                  {item.status === "ready" || item.status === "confirmed" ? (
+                    <p className="pick-hint">{CUSTOMER_STATUS_HINT[item.status]}</p>
+                  ) : null}
+                </article>
+              ))
+            )}
+
+            <button className="ghost small" onClick={() => void runLookup(result.phone4)} disabled={lookupBusy}>
+              {lookupBusy ? "확인 중…" : "새로고침"}
+            </button>
+          </div>
+        ) : null}
+      </section>
+
+      <footer className="footer">
+        {STORE.name} · {STORE.address}
+        <br />
+        {STORE.hours} / {STORE.closed}
+        <br />
+        번호는 입고·픽업 알림과 픽업 확인에만 씁니다. 등록 해지·삭제는 매장에 말씀해 주세요.
+      </footer>
+    </div>
+  );
+}
