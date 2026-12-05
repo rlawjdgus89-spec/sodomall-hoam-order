@@ -26,7 +26,7 @@ self.addEventListener("push", (event) => {
   const options = {
     body: data.body || "새 소식이 도착했어요.",
     icon: data.icon || "/icon-192.png",
-    badge: "/icon-192.png",
+    badge: "/badge-96.png",
     tag: data.tag || "hoam-pickup",
     renotify: true,
     requireInteraction: false,
