@@ -2964,9 +2964,27 @@ a {
 
 .pl-pick-actions .tiny {
   flex: 0 0 auto;
-  padding: 8px 11px;
+  width: auto;
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: none;
+  background: var(--brand);
+  color: #fff;
   font-size: 12px;
+  font-weight: 800;
   white-space: nowrap;
+}
+
+.pl-pick-actions .tiny.ok {
+  background: var(--brand);
+  color: #fff;
+}
+
+.pl-pick-actions .tiny.ghost {
+  background: #fff;
+  color: var(--muted);
+  border: 1px solid var(--line);
 }
 
 .pl-pick-actions .tiny:disabled {
