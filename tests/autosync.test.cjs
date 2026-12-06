@@ -105,34 +105,58 @@ test("락: 남의 락은 지우지 않는다", async () => {
   await releaseSyncLock(held);
 });
 
-test("락: Upstash가 있으면 SET NX EX로 서버 간에도 하나만 잡힌다", async () => {
+test("락: Upstash가 있으면 SET … EX … NX로 서버 간에도 하나만 잡힌다", async () => {
   const saved = { url: process.env.KV_REST_API_URL, token: process.env.KV_REST_API_TOKEN };
   process.env.KV_REST_API_URL = "https://redis.example.com";
   process.env.KV_REST_API_TOKEN = "redis-token";
   const calls = [];
   const fetchImpl = async (url, init) => {
-    calls.push({ url: String(url), init });
-    if (String(url).includes("/set/")) {
-      return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
-    }
+    const body = init?.body ? JSON.parse(init.body) : [];
+    calls.push({ url: String(url), init, body });
+    if (body[0] === "SET") return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
     return new Response(JSON.stringify({ result: 1 }), { status: 200 });
   };
   try {
     const lock = await acquireSyncLock({ fetchImpl, token: "tok-1", ttlSeconds: 45 });
     assert.ok(lock);
     assert.equal(lock.mode, "upstash");
-    const setCall = calls.find((call) => call.url.includes("/set/"));
-    assert.match(setCall.url, /NX=true/);
-    assert.match(setCall.url, /EX=45/);
+    const setCall = calls.find((call) => call.body[0] === "SET");
+    assert.equal(setCall.url, "https://redis.example.com");
+    assert.deepEqual(setCall.body, ["SET", setCall.body[1], "tok-1", "EX", "45", "NX"]);
     assert.equal(setCall.init.method, "POST");
-    assert.equal(setCall.init.body, "tok-1");
 
     await releaseSyncLock(lock, fetchImpl);
-    const evalCall = calls.find((call) => call.url.endsWith("/eval"));
+    const evalCall = calls.find((call) => call.body[0] === "EVAL");
     assert.ok(evalCall, "내가 잡은 락일 때만 지우도록 EVAL을 씁니다");
-    const body = JSON.parse(evalCall.init.body);
-    assert.equal(body[1], 1);
-    assert.ok(body[0].includes("DEL"));
+    assert.equal(evalCall.body[2], "1");
+    assert.equal(evalCall.body[4], "tok-1");
+    assert.ok(evalCall.body[1].includes("DEL"));
+  } finally {
+    if (saved.url === undefined) delete process.env.KV_REST_API_URL;
+    else process.env.KV_REST_API_URL = saved.url;
+    if (saved.token === undefined) delete process.env.KV_REST_API_TOKEN;
+    else process.env.KV_REST_API_TOKEN = saved.token;
+  }
+});
+
+test("락: 다른 요청이 잡고 있으면(result null) 비켜 주고, 락 서버가 이상하면 메모리 락으로 잡는다", async () => {
+  const saved = { url: process.env.KV_REST_API_URL, token: process.env.KV_REST_API_TOKEN };
+  process.env.KV_REST_API_URL = "https://redis.example.com";
+  process.env.KV_REST_API_TOKEN = "redis-token";
+  try {
+    const busy = await acquireSyncLock({
+      token: "x",
+      fetchImpl: async () => new Response(JSON.stringify({ result: null }), { status: 200 }),
+    });
+    assert.equal(busy, null, "이미 잡혀 있으면 기다리지 않고 비켜 줍니다");
+
+    const broken = await acquireSyncLock({
+      token: "fallback",
+      fetchImpl: async () => new Response(JSON.stringify({ error: "ERR syntax error" }), { status: 400 }),
+    });
+    assert.ok(broken, "락 서버가 오류면 메모리 락으로라도 겹치지 않게 합니다");
+    assert.equal(broken.mode, "memory");
+    await releaseSyncLock(broken);
   } finally {
     if (saved.url === undefined) delete process.env.KV_REST_API_URL;
     else process.env.KV_REST_API_URL = saved.url;

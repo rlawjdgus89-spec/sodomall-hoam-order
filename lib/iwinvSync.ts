@@ -157,7 +157,10 @@ function lockToken(): string {
 
 /**
  * 락 잡기. 이미 다른 요청이 잡고 있으면 `null`.
- * Upstash가 있으면 `SET key token NX EX ttl`로 서버 간에도 하나만 잡히게 합니다.
+ *
+ * Upstash가 있으면 `SET key token EX 60 NX`로 서버 간에도 하나만 잡히게 합니다.
+ * (Upstash REST는 명령을 JSON 배열로 보내는 방식을 공식으로 안내합니다)
+ * 락 서버가 응답을 못 하면, 적어도 한 인스턴스 안에서는 겹치지 않도록 메모리 락으로 내려갑니다.
  */
 export async function acquireSyncLock(opts: {
   fetchImpl?: typeof fetch;
@@ -172,24 +175,21 @@ export async function acquireSyncLock(opts: {
 
   if (redis) {
     try {
-      const res = await (opts.fetchImpl ?? fetch)(
-        `${redis.url}/set/${encodeURIComponent(key)}?NX=true&EX=${ttl}`,
-        {
-          method: "POST",
-          headers: { Authorization: `Bearer ${redis.token}`, "Content-Type": "text/plain" },
-          body: token,
-          cache: "no-store",
-        },
-      );
-      if (res.ok) {
-        const body = (await res.json().catch(() => null)) as { result?: string | null } | null;
-        if (body?.result === "OK") return { key, token, mode: "upstash" };
-        return null;
-      }
-      // 락 서버가 응답하지 않으면 장부를 두 번 부르지 않도록 이번에는 쉬어 갑니다.
-      return null;
+      const res = await (opts.fetchImpl ?? fetch)(redis.url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${redis.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(["SET", key, token, "EX", String(ttl), "NX"]),
+        cache: "no-store",
+      });
+      const body = res.ok
+        ? ((await res.json().catch(() => null)) as { result?: string | null; error?: string } | null)
+        : null;
+      if (body?.result === "OK") return { key, token, mode: "upstash" };
+      // `result: null` = 이미 다른 요청이 잡고 있음
+      if (body && Object.prototype.hasOwnProperty.call(body, "result")) return null;
+      // 응답이 이상하면(권한·형식 오류) 아래 메모리 락으로 이어 갑니다.
     } catch {
-      return null;
+      /* 아래 메모리 락으로 */
     }
   }
 
@@ -214,10 +214,10 @@ export async function releaseSyncLock(lock: SyncLock, fetchImpl?: typeof fetch):
   const script =
     "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
   try {
-    await (fetchImpl ?? fetch)(`${redis.url}/eval`, {
+    await (fetchImpl ?? fetch)(redis.url, {
       method: "POST",
       headers: { Authorization: `Bearer ${redis.token}`, "Content-Type": "application/json" },
-      body: JSON.stringify([script, 1, lock.key, lock.token]),
+      body: JSON.stringify(["EVAL", script, "1", lock.key, lock.token]),
       cache: "no-store",
     });
   } catch {
