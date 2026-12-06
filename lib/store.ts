@@ -107,6 +107,24 @@ function normalizeIwinvLast(raw: unknown): StoreState["iwinvLast"] {
   return { at, message };
 }
 
+function normalizeIwinvSync(raw: unknown): StoreState["iwinvSync"] {
+  if (!raw || typeof raw !== "object") return undefined;
+  const value = raw as Record<string, unknown>;
+  const text = (key: string, max = 200) =>
+    typeof value[key] === "string" ? (value[key] as string).slice(0, max) : undefined;
+  const lastAttemptAt = text("lastAttemptAt", 40);
+  const lastAutoSyncAt = text("lastAutoSyncAt", 40);
+  const lastError = text("lastError");
+  const lastErrorAt = text("lastErrorAt", 40);
+  if (!lastAttemptAt && !lastAutoSyncAt && !lastError && !lastErrorAt) return undefined;
+  const result: NonNullable<StoreState["iwinvSync"]> = {};
+  if (lastAttemptAt) result.lastAttemptAt = lastAttemptAt;
+  if (lastAutoSyncAt) result.lastAutoSyncAt = lastAutoSyncAt;
+  if (lastError) result.lastError = lastError;
+  if (lastErrorAt) result.lastErrorAt = lastErrorAt;
+  return result;
+}
+
 function normalize(raw: unknown): StoreState {
   const base = emptyState();
   if (!raw || typeof raw !== "object") return base;
@@ -132,6 +150,7 @@ function normalize(raw: unknown): StoreState {
         : undefined,
     iwinv: normalizeIwinv((value as { iwinv?: unknown }).iwinv),
     iwinvLast: normalizeIwinvLast((value as { iwinvLast?: unknown }).iwinvLast),
+    iwinvSync: normalizeIwinvSync((value as { iwinvSync?: unknown }).iwinvSync),
     legacy,
   };
 }

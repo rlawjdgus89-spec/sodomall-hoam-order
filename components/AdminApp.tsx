@@ -84,6 +84,8 @@ interface AdminData {
   };
   mode: "upstash" | "temporary";
   vapid: "env" | "generated";
+  /** 장부 자동 연동 상태 (10분 쿨타임) */
+  autoSync?: AutoSyncInfo;
 }
 
 function itemStatus(item: PickupItem, lines: Reservation[]): PickupStatus {
@@ -102,6 +104,19 @@ function isClosed(status: PickupStatus): boolean {
   return status === "picked" || status === "cancelled" || status === "noshow";
 }
 
+interface AutoSyncInfo {
+  /** 서버에 장부 계정이 있어 자동 연동이 켜져 있는지 */
+  enabled: boolean;
+  /** 쿨타임(초) — 기본 600초(10분) */
+  cooldownSeconds: number;
+  lastSyncAt: string | null;
+  lastAttemptAt: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  /** 다음 자동 연동까지 남은 초 (0이면 다음 손님 조회·화면 열기 때 바로) */
+  dueInSeconds: number;
+}
+
 interface SyncStatus {
   lastSyncAt: string | null;
   lastMessage: string | null;
@@ -111,6 +126,8 @@ interface SyncStatus {
   source?: "env" | "saved" | "none";
   /** 가려진 지점 아이디 (비밀번호는 오지 않습니다) */
   username?: string;
+  /** 자동 연동 상태 — /admin 상단에 "자동 연동 중 · 마지막 동기화" 표시 */
+  autoSync?: AutoSyncInfo;
 }
 
 interface SyncResult extends SyncStatus {
@@ -210,6 +227,15 @@ export default function AdminApp() {
         stats?: { total: number; subscribed: number };
       };
       setData(ordersData);
+      // 주문 조회 응답에 실려 오는 자동 연동 상태로 상단 표시를 계속 맞춥니다.
+      if (ordersData.autoSync) {
+        setSyncStatus((prev) => ({
+          ...(prev ?? { lastSyncAt: null, lastMessage: null }),
+          autoSync: ordersData.autoSync,
+          configured: prev?.configured ?? ordersData.autoSync?.enabled,
+          mode: ordersData.mode,
+        }));
+      }
       setCustomers(customersData.customers ?? []);
       setCustomerStats(customersData.stats ?? { total: 0, subscribed: 0 });
     } catch {
@@ -364,6 +390,25 @@ export default function AdminApp() {
   }, [pin, loadSyncStatus]);
 
   /**
+   * 자동 연동 표시 문구.
+   * `/admin` 상단에 "자동 연동 중 (마지막 동기화: 방금 전 / 12/6 13:05)"로 보입니다.
+   */
+  function autoSyncText(): { label: string; detail: string } {
+    const info = syncStatus?.autoSync;
+    const last = info?.lastSyncAt ?? syncStatus?.lastSyncAt ?? null;
+    const enabled = info?.enabled ?? syncStatus?.configured !== false;
+    if (!enabled) {
+      return { label: "자동 연동 꺼짐", detail: "소도몰 지점 계정을 저장하면 10분마다 알아서 맞춰요." };
+    }
+    if (!last) {
+      return { label: "자동 연동 준비됨", detail: "아직 장부를 한 번도 불러오지 않았어요." };
+    }
+    const ago = timeAgo(last);
+    const agoText = ago === "방금" ? "방금 전" : ago;
+    return { label: `자동 연동 중 · ${agoText}`, detail: `마지막 동기화: ${agoText} (${shortDateTime(last)})` };
+  }
+
+  /**
    * 소도몰 장부에서 불러오기 — **서버**(`/api/admin/sync-iwinv`)가 지점 관리자 장부에
    * 직접 로그인해 주문을 받아 앱 주문목록에 바로 반영합니다.
    *
@@ -411,6 +456,7 @@ export default function AdminApp() {
         configured: result.configured ?? prev?.configured,
         source: result.source ?? prev?.source,
         username: result.username ?? prev?.username,
+        autoSync: result.autoSync ?? prev?.autoSync,
       }));
       setSyncMessage(result.message ?? "장부를 불러왔어요.");
       setToast(mode === "clear" ? "저장한 소도몰 계정을 지웠어요" : "소도몰 장부를 불러왔어요");
@@ -1999,18 +2045,21 @@ export default function AdminApp() {
         <>
           <div className="panel">
             <button className="panel-toggle" onClick={() => setSyncOpen((prev) => !prev)}>
-              <span>🔄 소도몰 장부에서 불러오기</span>
-              <span>
-                {syncOpen
-                  ? "접기"
-                  : syncStatus?.lastSyncAt
-                    ? `지난 불러오기 ${shortDateTime(syncStatus.lastSyncAt)}`
-                    : "열기"}
-              </span>
+              <span>🔄 소도몰 장부 자동 연동</span>
+              <span>{syncOpen ? "접기" : autoSyncText().label}</span>
             </button>
 
             {syncOpen ? (
               <div className="paste-body">
+                <p className="hint">
+                  <b>🔄 {autoSyncText().label}</b> — {autoSyncText().detail}
+                  <br />
+                  마지막 동기화에서 10분이 지나면, 손님이 주문을 조회하거나 이 화면을 열 때 서버가 장부를
+                  알아서 다시 맞춥니다. 버튼을 누르지 않아도 돼요.
+                  {syncStatus?.autoSync?.lastError
+                    ? ` 지난 자동 연동은 안 됐어요: ${syncStatus.autoSync.lastError}`
+                    : ""}
+                </p>
                 <p className="hint">
                   소도몰 지점 관리자 장부에서 <b>예약(미픽업) 전체</b>와 <b>최근 30일 픽업·취소·노쇼</b>를
                   바로 가져옵니다. 서버가 소도몰 장부에 직접 연결해 주문을 받아 오니, 사장님 폰으로 따로 로그인하지 않아도 돼요.
@@ -2037,7 +2086,7 @@ export default function AdminApp() {
                         onClick={() => void syncFromServer("sync")}
                         disabled={syncBusy}
                       >
-                        {syncBusy ? "불러오는 중…" : "지금 장부에서 불러오기"}
+                        {syncBusy ? "불러오는 중…" : "🔄 지금 장부에서 불러오기"}
                       </button>
                       <button className="mini ghost" onClick={() => void syncFromServer("clear")} disabled={syncBusy}>
                         계정 지우기

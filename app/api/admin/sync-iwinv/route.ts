@@ -1,6 +1,12 @@
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { applyCsvImport } from "@/lib/importOrders";
-import { IwinvError, collectIwinvOrders, iwinvBase, maskIwinvId, type IwinvCredentials } from "@/lib/iwinv";
+import { IwinvError, collectIwinvOrders, iwinvBase, maskIwinvId } from "@/lib/iwinv";
+import {
+  acquireSyncLock,
+  autoSyncStatus,
+  releaseSyncLock,
+  resolveIwinvCredentials,
+} from "@/lib/iwinvSync";
 import { getState, newId, saveState, storageMode } from "@/lib/store";
 import type { StoreState } from "@/lib/types";
 
@@ -13,22 +19,8 @@ function noStore(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-function envCredentials(): IwinvCredentials | null {
-  const id = String(process.env.IWINV_ID ?? "").trim();
-  const pw = String(process.env.IWINV_PW ?? "");
-  return id && pw ? { id, pw } : null;
-}
-
-/** 환경변수가 있으면 환경변수, 없으면 사장님이 저장한 계정 */
-function credentialsOf(state: StoreState): { creds: IwinvCredentials; source: "env" | "saved" } | null {
-  const env = envCredentials();
-  if (env) return { creds: env, source: "env" };
-  if (state.iwinv?.id && state.iwinv.pw) return { creds: { id: state.iwinv.id, pw: state.iwinv.pw }, source: "saved" };
-  return null;
-}
-
 function statusPayload(state: StoreState) {
-  const found = credentialsOf(state);
+  const found = resolveIwinvCredentials(state);
   return {
     ok: true,
     configured: Boolean(found),
@@ -37,6 +29,8 @@ function statusPayload(state: StoreState) {
     savedAt: state.iwinv?.savedAt ?? null,
     lastSyncAt: state.iwinvLast?.at ?? null,
     lastMessage: state.iwinvLast?.message ?? null,
+    /** 자동 연동 — 쿨타임·마지막 시도·마지막 실패 (손님 조회·사장님 화면이 열릴 때 10분마다 자동) */
+    autoSync: autoSyncStatus(state),
     baseUrl: iwinvBase(),
     mode: storageMode,
   };
@@ -66,6 +60,9 @@ interface SyncBody {
  *
  * 반영은 주문목록 CSV와 **같은 병합 규칙**을 씁니다. 다만 앱에서 직접 손본
  * 메모·결제 상태·픽업 시각은 되돌리지 않습니다(`preserveLocal`).
+ *
+ * 자동 연동(`runAutoSync`)과 같은 락을 쓰므로, 자동 연동이 장부를 받는 중에
+ * 버튼을 누르면 겹쳐 부르지 않고 "지금 맞추는 중"이라고 알려 줍니다.
  */
 export async function POST(request: Request) {
   if (!isAdmin(request)) return unauthorized();
@@ -96,7 +93,7 @@ export async function POST(request: Request) {
     await saveState(state);
   }
 
-  const found = credentialsOf(state);
+  const found = resolveIwinvCredentials(state);
   if (!found) {
     return noStore(
       {
@@ -112,9 +109,21 @@ export async function POST(request: Request) {
   const closedDays = Number(body.closedDays);
   const days = Number.isFinite(closedDays) && closedDays >= 0 && closedDays <= 365 ? Math.floor(closedDays) : 30;
 
+  const lock = await acquireSyncLock();
+  if (!lock) {
+    return noStore(
+      {
+        ...statusPayload(state),
+        code: "locked",
+        error: "지금 장부를 맞추는 중이에요. 1분쯤 뒤에 다시 확인해 주세요.",
+      },
+      409,
+    );
+  }
+
+  const now = new Date().toISOString();
   try {
     const collected = await collectIwinvOrders({ creds: found.creds, base: iwinvBase(), closedDays: days });
-    const now = new Date().toISOString();
     const counts = applyCsvImport(state, collected.rows, { now, nextId: newId, preserveLocal: true });
 
     const parts = [
@@ -128,6 +137,9 @@ export async function POST(request: Request) {
     const message = parts.join(" · ");
 
     state.iwinvLast = { at: now, message };
+    state.iwinvSync = { ...(state.iwinvSync ?? {}), lastAttemptAt: now };
+    delete state.iwinvSync.lastError;
+    delete state.iwinvSync.lastErrorAt;
     await saveState(state);
 
     return noStore({
@@ -147,18 +159,27 @@ export async function POST(request: Request) {
       reservations: state.reservations.length,
     });
   } catch (error) {
-    if (error instanceof IwinvError) {
-      const message =
-        error.code === "auth"
+    const message =
+      error instanceof IwinvError
+        ? error.code === "auth"
           ? "소도몰 지점 아이디·비밀번호가 맞지 않아요. 다시 확인해 주세요."
           : error.code === "role"
             ? "지점 계정만 불러올 수 있어요. 소도몰 지점 아이디로 저장해 주세요."
-            : error.message;
-      return noStore({ ...statusPayload(state), error: message, code: error.code }, error.code === "auth" ? 401 : 502);
+            : error.message
+        : "장부를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.";
+
+    // 실패도 남겨 10분 동안 자동 연동이 같은 로그인을 되풀이하지 않게 합니다.
+    state.iwinvSync = { ...(state.iwinvSync ?? {}), lastAttemptAt: now, lastError: message, lastErrorAt: now };
+    await saveState(state).catch(() => undefined);
+
+    if (error instanceof IwinvError) {
+      return noStore(
+        { ...statusPayload(state), error: message, code: error.code },
+        error.code === "auth" ? 401 : 502,
+      );
     }
-    return noStore(
-      { ...statusPayload(state), error: "장부를 불러오지 못했어요. 잠시 후 다시 시도해 주세요." },
-      500,
-    );
+    return noStore({ ...statusPayload(state), error: message }, 500);
+  } finally {
+    await releaseSyncLock(lock);
   }
 }

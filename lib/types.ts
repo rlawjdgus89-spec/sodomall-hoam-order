@@ -155,6 +155,17 @@ export interface StoreState {
   iwinv?: IwinvSettings;
   /** 마지막으로 장부를 불러온 때와 결과 (환경변수·저장 계정 모두) */
   iwinvLast?: { at: string; message: string };
+  /** 장부 자동 연동 상태 — 마지막 시도·마지막 자동 성공·마지막 실패 (10분 쿨타임 판단용) */
+  iwinvSync?: {
+    /** 마지막으로 동기화를 시도한 시각 (성공·실패 모두) */
+    lastAttemptAt?: string;
+    /** 마지막으로 자동 연동이 성공한 시각 */
+    lastAutoSyncAt?: string;
+    /** 마지막 자동 연동 실패 사유 (사람이 읽는 문구) */
+    lastError?: string;
+    /** 마지막 자동 연동 실패 시각 — 이 뒤 10분은 다시 시도하지 않습니다 */
+    lastErrorAt?: string;
+  };
   /** 환경변수 VAPID 키가 없을 때 자동 생성해 보관하는 키 */
   vapid?: { publicKey: string; privateKey: string };
   /** 예전(v1) 주문형 앱 데이터 — 지우지 않고 보관만 합니다. */

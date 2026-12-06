@@ -1,10 +1,12 @@
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { isPickupStatus } from "@/lib/catalog";
 import { normalizeArrivalDate } from "@/lib/dates";
+import { autoSyncDue, autoSyncStatus, resolveIwinvCredentials, runAutoSync } from "@/lib/iwinvSync";
 import { applyReservationEdit, type ReservationPatch } from "@/lib/orders";
 import { vapidSource } from "@/lib/push";
 import { getState, newId, saveState, storageMode } from "@/lib/store";
-import type { PaymentStatus, PickupItem, PickupStatus, Reservation } from "@/lib/types";
+import type { PaymentStatus, PickupItem, PickupStatus, Reservation, StoreState } from "@/lib/types";
+import { after } from "next/server";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -17,10 +19,29 @@ function itemKey(name: string): string {
   return name.replace(/\s+/g, "").toLowerCase();
 }
 
+/**
+ * 사장님 화면을 열 때도 장부 자동 연동을 한 번 예약합니다.
+ * 응답을 기다리지 않고 서버 함수가 살아 있는 동안(`after`) 받아 오며,
+ * 다음 30초 폴링에서 최신 주문이 화면에 맣힙니다.
+ */
+function scheduleAutoSync(state: StoreState): void {
+  if (!resolveIwinvCredentials(state)) return;
+  if (!autoSyncDue(state.iwinvLast?.at, state.iwinvSync?.lastErrorAt)) return;
+  const run = runAutoSync({ state, trigger: "admin" });
+  after(async () => {
+    await run;
+  });
+}
+
 /** 사장님 화면 데이터 (품목 · 예약 · 알림 기록) */
 export async function GET(request: Request) {
   if (!isAdmin(request)) return unauthorized();
   const state = await getState();
+  try {
+    scheduleAutoSync(state);
+  } catch {
+    // `after`를 쓸 수 없는 환경에서도 화면은 그대로
+  }
 
   const pushByPhone4: Record<string, number> = {};
   for (const customer of state.customers) {
@@ -43,6 +64,8 @@ export async function GET(request: Request) {
     },
     mode: storageMode,
     vapid: await vapidSource(),
+    /** 장부 자동 연동 상태 — 화면 상단에 "자동 연동 중 · 마지막 동기화 …"로 보입니다 */
+    autoSync: autoSyncStatus(state),
   });
 }
 
