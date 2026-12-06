@@ -2910,3 +2910,80 @@ a {
 .pl-group-btn:disabled {
   opacity: 0.55;
 }
+
+/* 픽업조회 — 픽업할 줄 하나하나 체크 · 선택 합계 */
+.pl-check {
+  flex: 0 0 auto;
+  align-self: center;
+  width: 19px;
+  height: 19px;
+  margin: 0;
+  accent-color: var(--brand);
+}
+
+.pl-check-space {
+  flex: 0 0 auto;
+  width: 19px;
+  height: 19px;
+}
+
+.pl-row[data-checked="true"] {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 1px rgba(14, 122, 87, 0.28);
+}
+
+.pl-pick-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border: 1px dashed rgba(14, 122, 87, 0.35);
+  border-radius: 12px;
+  background: var(--brand-soft);
+}
+
+.pl-pick-count {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--brand-dark);
+}
+
+.pl-pick-count b {
+  font-weight: 900;
+}
+
+.pl-pick-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pl-pick-actions .tiny {
+  flex: 0 0 auto;
+  padding: 8px 11px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.pl-pick-actions .tiny:disabled {
+  opacity: 0.5;
+}
+
+/* 픽업 완료를 누른 시각 표기 */
+.line-picked-at {
+  color: var(--brand-dark);
+  font-weight: 800;
+}
+
+.picked-at {
+  display: block;
+  margin-top: 1px;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--muted);
+  white-space: nowrap;
+}

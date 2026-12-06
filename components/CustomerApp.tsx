@@ -53,7 +53,11 @@ interface LookupResponse {
   error?: string;
 }
 
-const STORAGE_PHONE4 = "hoam.v2.phone4";
+/**
+ * 예전에 주문조회 뒷 4자리를 담아 두던 열쇠. 지금은 저장하지 않고,
+ * 예전에 남은 값이 있으면 화면에 들어올 때 지우기만 합니다.
+ */
+const LEGACY_STORAGE_PHONE4 = "hoam.v2.phone4";
 const STORAGE_NICK = "hoam.v2.nick.";
 
 function readSavedNickname(phone4: string): string {
@@ -188,7 +192,6 @@ export default function CustomerApp() {
     summary: LookupSummary;
     registered: boolean;
   } | null>(null);
-  const [remembered, setRemembered] = useState(false);
   /** 같은 뒷번호가 여럿이라 닉네임을 골라야 하는 상태 */
   const [needsNickname, setNeedsNickname] = useState(false);
   const [nickGroups, setNickGroups] = useState<NicknameGroup[]>([]);
@@ -258,13 +261,6 @@ export default function CustomerApp() {
 
       setSelected({});
       setShowOld(false);
-      if (!nickname) {
-        try {
-          localStorage.setItem(STORAGE_PHONE4, phone4);
-        } catch {
-          /* 무시 */
-        }
-      }
       requestAnimationFrame(() => {
         resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
       });
@@ -275,22 +271,36 @@ export default function CustomerApp() {
     }
   }, []);
 
-  // 다시 방문: 기억해 둔 뒷 4자리 + 닉네임으로 바로 조회, 알림에서 온 링크(?p=1234)도 처리
+  // 주문조회 뒷 4자리 칸은 화면에 들어올 때마다 빈칸으로 시작합니다.
+  // 예전에는 마지막으로 조회한 번호를 localStorage에 담아 두고 다음 방문에
+  // 그 번호로 자동 조회했는데, 새로 열어도 이전 손님 번호가 남아 보였습니다.
+  // 지금은 저장해 둔 번호를 읽지 않고(남아 있으면 지우고) 빈칸으로 시작하며,
+  // 알림을 눌러 들어온 링크(?p=1234)만 그 한 번 조회한 뒤 주소에서 값을 지웁니다.
+  // 그래서 새로고침하면 다시 빈칸입니다. (웹 푸시 구독은 건드리지 않습니다)
   useEffect(() => {
-    let saved = "";
     try {
-      saved = localStorage.getItem(STORAGE_PHONE4) ?? "";
+      localStorage.removeItem(LEGACY_STORAGE_PHONE4);
     } catch {
       /* 무시 */
     }
-    const fromLink = new URLSearchParams(window.location.search).get("p") ?? "";
-    const phone4 = /^\d{4}$/.test(fromLink) ? fromLink : /^\d{4}$/.test(saved) ? saved : "";
-    if (phone4) {
-      setLookup4(phone4);
-      setRemembered(!fromLink);
-      const savedNick = readSavedNickname(phone4);
-      void runLookup(phone4, savedNick || undefined);
+
+    let fromLink = "";
+    try {
+      const url = new URL(window.location.href);
+      fromLink = url.searchParams.get("p") ?? "";
+      if (url.searchParams.has("p")) {
+        url.searchParams.delete("p");
+        window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+      }
+    } catch {
+      /* 무시 */
     }
+
+    if (!/^\d{4}$/.test(fromLink)) return;
+    const phone4 = fromLink;
+    setLookup4(phone4);
+    const savedNick = readSavedNickname(phone4);
+    void runLookup(phone4, savedNick || undefined);
   }, [runLookup]);
 
   // 번호를 다 적으면, 그 뒷번호로 주문한 닉네임을 확인해
@@ -410,12 +420,6 @@ export default function CustomerApp() {
         nickname: data.nickname || regNickname.trim() || undefined,
       });
       setLookup4(data.phone4);
-      try {
-        localStorage.setItem(STORAGE_PHONE4, data.phone4);
-      } catch {
-        /* 무시 */
-      }
-      setRemembered(false);
       // 번호 등록이 끝났으니 바로 알림을 시도하고, 내 내역도 보여 줍니다.
       if (thenPush) await enablePush(normalized);
       void runLookup(data.phone4, data.nickname || regNickname.trim() || undefined);
@@ -548,7 +552,12 @@ export default function CustomerApp() {
               if (event.key === "Enter") void runLookup(lookup4);
             }}
             placeholder="0000"
+            name="hoam-lookup-phone4"
+            type="text"
             inputMode="numeric"
+            autoComplete="off"
+            autoCorrect="off"
+            spellCheck={false}
             maxLength={4}
             aria-label="연락처 뒤 4자리"
             className="phone4-input"
@@ -559,9 +568,6 @@ export default function CustomerApp() {
         </div>
         <p className="lookup-hint">연락처 뒤 4자리만 넣으면 지금 찾아갈 물건이 보여요.</p>
 
-        {remembered && result ? (
-          <p className="lookup-hint muted">지난번 등록하신 번호로 바로 조회했어요.</p>
-        ) : null}
         {lookupError ? <p className="error">{lookupError}</p> : null}
       </section>
 
@@ -592,7 +598,7 @@ export default function CustomerApp() {
         )}
       </section>
 
-      {registerOpen || registered || (!result && !remembered) ? (
+      {registerOpen || registered || !result ? (
         <section className="card register-card" id="register" ref={registerRef}>
           <div className="card-head">
             <div>

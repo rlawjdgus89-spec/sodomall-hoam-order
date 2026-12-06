@@ -24,6 +24,8 @@ export interface LookupLine {
   status: PickupStatus;
   itemReady: boolean;
   orderedAt: string;
+  /** 픽업 완료를 누른 시각 (없으면 빈 값) — 사장님 화면 `픽업완료 (12/6 12:25)` 표기용 */
+  pickedUpAt?: string;
 }
 
 export interface NicknameGroup {
@@ -73,6 +75,7 @@ export function buildLookupLines(
       status: statusOf(reservation, item),
       itemReady: Boolean(item.readyAt),
       orderedAt: reservation.orderedAt ?? reservation.createdAt,
+      pickedUpAt: reservation.pickedUpAt ?? (reservation.status === "picked" ? reservation.pickupAt : undefined),
     });
   }
 

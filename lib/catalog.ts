@@ -96,6 +96,22 @@ export function compactDateTime(iso: string | undefined): string {
   });
 }
 
+/**
+ * 픽업 완료를 누른 시각 — `12/6 12:25` (한국 시간)
+ *
+ * 사장님 화면과 주문목록의 `픽업완료 (12/6 12:25)` 표기에 씁니다.
+ */
+export function pickupStamp(iso: string | undefined): string {
+  const text = compactDateTime(iso); // 2026-12-06 12:25
+  if (!text) return "";
+  const [day, time] = text.split(" ");
+  const parts = (day ?? "").split("-");
+  const month = Number(parts[1]);
+  const date = Number(parts[2]);
+  if (!month || !date || !time) return "";
+  return `${month}/${date} ${time}`;
+}
+
 /** 표 안에서 쓰는 숫자 금액 (원 표기 없이) */
 export function amountText(value: number): string {
   return Math.max(0, Math.round(value || 0)).toLocaleString("ko-KR");

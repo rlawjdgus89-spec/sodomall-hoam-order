@@ -1,7 +1,16 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { STATUS_LABEL, amountText, compactDateTime, formatPrice, shortDate, shortDateTime, timeAgo } from "@/lib/catalog";
+import {
+  STATUS_LABEL,
+  amountText,
+  compactDateTime,
+  formatPrice,
+  pickupStamp,
+  shortDate,
+  shortDateTime,
+  timeAgo,
+} from "@/lib/catalog";
 import { compareArrivalDesc, arrivalLabel, dateHeadLabel, isFutureArrival, isStaleArrival, todayISO } from "@/lib/dates";
 import { decodeCsvBytes, describeCsvParse, parseOrderCsv, type CsvParseResult } from "@/lib/csvImport";
 import { planBatchNotify, resolveBatchRecipients } from "@/lib/batchNotify";
@@ -35,6 +44,8 @@ interface PickupLine {
   prepaid: boolean;
   status: PickupStatus;
   orderedAt: string;
+  /** 픽업 완료를 누른 시각 (없으면 빈 값) */
+  pickedUpAt?: string;
 }
 
 interface PickupLookup {
@@ -177,6 +188,8 @@ export default function AdminApp() {
   const [plError, setPlError] = useState<string | null>(null);
   const [plResult, setPlResult] = useState<PickupLookup | null>(null);
   const [plRowBusy, setPlRowBusy] = useState<string | null>(null);
+  /** 픽업조회에서 픽업할 줄 하나하나 체크한 것 */
+  const [plSelected, setPlSelected] = useState<Record<string, true>>({});
 
   const load = useCallback(async (currentPin: string) => {
     setLoading(true);
@@ -270,6 +283,7 @@ export default function AdminApp() {
         nicknameGroups: data.nicknameGroups ?? [],
         selectedNickname: data.selectedNickname ?? null,
       });
+      setPlSelected({});
       try {
         sessionStorage.setItem(LOOKUP_KEY, digits);
       } catch {
@@ -1199,6 +1213,37 @@ export default function AdminApp() {
     (line) => !line.prepaid && line.status !== "cancelled",
   ).length;
 
+  /** 픽업조회에서 체크한 줄 — 아직 픽업 전인 줄만 셉니다 */
+  const plSelectedRows = useMemo(
+    () => plOpenLines.filter((line) => plSelected[line.id]),
+    [plOpenLines, plSelected],
+  );
+  const plSelectedAmount = useMemo(
+    () => plSelectedRows.reduce((sum, line) => sum + line.amount, 0),
+    [plSelectedRows],
+  );
+
+  function togglePickLine(id: string) {
+    setPlSelected((prev) => {
+      const next = { ...prev };
+      if (next[id]) delete next[id];
+      else next[id] = true;
+      return next;
+    });
+  }
+
+  /** 체크한 줄들만 한 번에 픽업 완료 (누른 시각은 서버가 pickedUpAt에 남김) */
+  function pickupCheckedLines() {
+    const ids = plSelectedRows.map((line) => line.id);
+    if (!ids.length) {
+      setToast("픽업할 항목을 먼저 체크해 주세요.");
+      return;
+    }
+    if (!window.confirm(`체크한 ${ids.length}건(${amountText(plSelectedAmount)}원)을 픽업 완료로 바꿀까요?`)) return;
+    setPlSelected({});
+    void patchPickupLine(ids, { status: "picked" }, "픽업 완료로 바꿨어요");
+  }
+
   /** 입고일 하나의 픽업 전 주문을 한 번에 픽업 완료로 */
   function pickupGroup(lines: PickupLine[]) {
     const ids = lines
@@ -1256,7 +1301,7 @@ export default function AdminApp() {
   }
 
   return (
-    <div className={`admin-shell${tab === "pickup" && selectionCount > 0 ? " has-bar" : ""}${tab === "orders" && selectedOrderRows.length > 0 ? " has-bar" : ""}`}>
+    <div className={`admin-shell${tab === "pickup" && selectionCount > 0 ? " has-bar" : ""}${tab === "lookup" && plSelectedRows.length > 0 ? " has-bar" : ""}${tab === "orders" && selectedOrderRows.length > 0 ? " has-bar" : ""}`}>
       <header className="admin-top">
         <div className="row">
           <div className="admin-title">
@@ -1662,6 +1707,12 @@ export default function AdminApp() {
                                   <span>
                                     {line.orderedAt ? `주문 ${shortDateTime(line.orderedAt)}` : "주문일 모름"}
                                     {line.memo ? ` · ${line.memo}` : ""}
+                                    {line.status === "picked" ? (
+                                      <b className="line-picked-at">
+                                        {" "}
+                                        픽업완료 ({pickupStamp(line.pickedUpAt ?? line.pickupAt) || "시각 모름"})
+                                      </b>
+                                    ) : null}
                                   </span>
                                   <span className="line-actions">
                                     {line.status === "picked" ? (
@@ -1798,6 +1849,32 @@ export default function AdminApp() {
                   ) : null}
                 </div>
 
+                <div className="pl-pick-bar">
+                  <span className="pl-pick-count">
+                    {plSelectedRows.length ? (
+                      <>
+                        <b>선택 {plSelectedRows.length}건</b> · 합계 {amountText(plSelectedAmount)}원
+                      </>
+                    ) : (
+                      "픽업할 항목을 하나씩 체크하세요"
+                    )}
+                  </span>
+                  <div className="pl-pick-actions">
+                    {plSelectedRows.length ? (
+                      <button className="tiny ghost" onClick={() => setPlSelected({})}>
+                        선택 해제
+                      </button>
+                    ) : null}
+                    <button
+                      className="tiny ok"
+                      onClick={pickupCheckedLines}
+                      disabled={!plSelectedRows.length || plRowBusy !== null}
+                    >
+                      선택 항목 픽업 완료
+                    </button>
+                  </div>
+                </div>
+
                 {plGroups.map((group) => (
                   <section className="ord-card" key={group.date || "none"}>
                     <div className="ord-head">
@@ -1816,14 +1893,29 @@ export default function AdminApp() {
 
                     <div className="pl-lines">
                       {group.lines.map((line) => (
-                        <div className="pl-row" key={line.id} data-status={line.status}>
+                        <div className="pl-row" key={line.id} data-status={line.status} data-checked={Boolean(plSelected[line.id])}>
                           <div className="pl-row-top">
+                            {line.status !== "picked" && line.status !== "cancelled" && line.status !== "noshow" ? (
+                              <input
+                                type="checkbox"
+                                className="pl-check"
+                                checked={Boolean(plSelected[line.id])}
+                                onChange={() => togglePickLine(line.id)}
+                                aria-label={`${line.name} 픽업 대상으로 체크`}
+                              />
+                            ) : (
+                              <span className="pl-check-space" aria-hidden />
+                            )}
                             <b>{line.name}</b>
                             <span className="pl-qty">{line.qty}개</span>
                             <span className="pl-amt">{amountText(line.amount)}원</span>
                           </div>
                           <div className="pl-row-mid">
-                            <span className={`pill ${line.status}`}>{ADMIN_STATUS_SHORT[line.status]}</span>
+                            <span className={`pill ${line.status}`}>
+                              {line.status === "picked"
+                                ? `픽업완료 (${pickupStamp(line.pickedUpAt) || "시각 모름"})`
+                                : ADMIN_STATUS_SHORT[line.status]}
+                            </span>
                             <span className="pl-pay" data-paid={line.prepaid}>
                               {line.prepaid ? "결제완료" : "미결제"}
                             </span>
@@ -2247,6 +2339,11 @@ export default function AdminApp() {
                         <td className="c-amt">{amountText(amount)}</td>
                         <td className="c-status" data-status={reservation.status}>
                           {ADMIN_STATUS_SHORT[reservation.status]}
+                          {reservation.status === "picked" ? (
+                            <small className="picked-at">
+                              ({pickupStamp(reservation.pickedUpAt ?? reservation.pickupAt) || "시각 모름"})
+                            </small>
+                          ) : null}
                         </td>
                         <td className="c-pay" data-paid={paymentOf(reservation) === "결제완료"}>
                           {paymentOf(reservation)}
@@ -2391,6 +2488,27 @@ export default function AdminApp() {
 
       {loading ? <div className="loading-dot">불러오는 중…</div> : null}
       {toast ? <div className="toast">{toast}</div> : null}
+
+      {tab === "lookup" && plSelectedRows.length > 0 ? (
+        <div className="batch-bar">
+          <div className="batch-bar-inner">
+            <div className="batch-copy">
+              <b>
+                선택 {plSelectedRows.length}건 · 합계 {amountText(plSelectedAmount)}원
+              </b>
+              <span>누르면 지금 시각으로 픽업 완료가 기록돼요</span>
+            </div>
+            <div className="batch-actions">
+              <button className="mini ghost" onClick={() => setPlSelected({})}>
+                선택 해제
+              </button>
+              <button className="batch-go" onClick={pickupCheckedLines} disabled={plRowBusy !== null}>
+                선택 항목 픽업 완료
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {tab === "pickup" && selectionCount > 0 ? (
         <div className="batch-bar">
