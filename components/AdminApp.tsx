@@ -1707,10 +1707,10 @@ export default function AdminApp() {
                                   <span>
                                     {line.orderedAt ? `주문 ${shortDateTime(line.orderedAt)}` : "주문일 모름"}
                                     {line.memo ? ` · ${line.memo}` : ""}
-                                    {line.status === "picked" ? (
+                                    {line.status === "picked" && pickupStamp(line.pickedUpAt ?? line.pickupAt) ? (
                                       <b className="line-picked-at">
                                         {" "}
-                                        픽업완료 ({pickupStamp(line.pickedUpAt ?? line.pickupAt) || "시각 모름"})
+                                        픽업완료 ({pickupStamp(line.pickedUpAt ?? line.pickupAt)})
                                       </b>
                                     ) : null}
                                   </span>
@@ -1912,8 +1912,8 @@ export default function AdminApp() {
                           </div>
                           <div className="pl-row-mid">
                             <span className={`pill ${line.status}`}>
-                              {line.status === "picked"
-                                ? `픽업완료 (${pickupStamp(line.pickedUpAt) || "시각 모름"})`
+                              {line.status === "picked" && pickupStamp(line.pickedUpAt)
+                                ? `픽업완료 (${pickupStamp(line.pickedUpAt)})`
                                 : ADMIN_STATUS_SHORT[line.status]}
                             </span>
                             <span className="pl-pay" data-paid={line.prepaid}>
@@ -2339,9 +2339,9 @@ export default function AdminApp() {
                         <td className="c-amt">{amountText(amount)}</td>
                         <td className="c-status" data-status={reservation.status}>
                           {ADMIN_STATUS_SHORT[reservation.status]}
-                          {reservation.status === "picked" ? (
+                          {reservation.status === "picked" && pickupStamp(reservation.pickedUpAt ?? reservation.pickupAt) ? (
                             <small className="picked-at">
-                              ({pickupStamp(reservation.pickedUpAt ?? reservation.pickupAt) || "시각 모름"})
+                              ({pickupStamp(reservation.pickedUpAt ?? reservation.pickupAt)})
                             </small>
                           ) : null}
                         </td>
